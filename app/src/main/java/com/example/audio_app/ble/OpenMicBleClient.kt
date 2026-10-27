@@ -38,8 +38,26 @@ data class OpenMicBleStatus(
     val wifiIp: String?,
     val micLeft: MicState = MicState.UNKNOWN,
     val micRight: MicState = MicState.UNKNOWN,
+    val charging: Boolean = false,
+    val usbPower: Boolean = false,
 ) {
+    /** Battery percentage for display.
+     *
+     *  Uses the same 3100..4100 mV span as the firmware's LED bar, so the number
+     *  here and the number of lit LEDs always agree. A lithium cell's real
+     *  voltage curve is not linear, so this reads high in the middle of the
+     *  range; showing the voltage alongside lets the user judge for themselves.
+     *  Charging raises the terminal voltage, which inflates the reading further,
+     *  hence the separate charging flag rather than trying to correct for it. */
+    val batteryPercent: Int?
+        get() = batteryMv?.let { mv ->
+            ((mv - BAT_EMPTY_MV) * 100 / (BAT_FULL_MV - BAT_EMPTY_MV)).coerceIn(0, 100)
+        }
+
     companion object {
+        const val BAT_EMPTY_MV = 3100
+        const val BAT_FULL_MV = 4100
+
         fun parse(json: String): OpenMicBleStatus {
             val obj = JSONObject(json)
             val sd = obj.optString("sdcard", "").uppercase()
@@ -57,6 +75,9 @@ data class OpenMicBleStatus(
                 // missing field to blank first and treat that as "unknown".
                 micLeft = MicState.from(obj.optString("mic_l", "").ifBlank { null }),
                 micRight = MicState.from(obj.optString("mic_r", "").ifBlank { null }),
+                // Absent in older firmware, which simply means "not reported".
+                charging = obj.optInt("charging", 0) != 0,
+                usbPower = obj.optInt("usb", 0) != 0,
             )
         }
     }
@@ -87,6 +108,7 @@ class OpenMicBleClient(
     private var statusCharacteristic: BluetoothGattCharacteristic? = null
     private var wifiIpCharacteristic: BluetoothGattCharacteristic? = null
     private var commandCharacteristic: BluetoothGattCharacteristic? = null
+    private var timeCharacteristic: BluetoothGattCharacteristic? = null
     private var isScanning = false
     private var lastStatus: OpenMicBleStatus? = null
     private var discoveryStarted = false
@@ -171,10 +193,11 @@ class OpenMicBleClient(
                 statusCharacteristic = found.getCharacteristic(STATUS_CHARACTERISTIC)
                 wifiIpCharacteristic = found.getCharacteristic(WIFI_IP_CHARACTERISTIC)
                 commandCharacteristic = found.getCharacteristic(COMMAND_CHARACTERISTIC)
+                timeCharacteristic = found.getCharacteristic(TIME_CHARACTERISTIC)
                 Log.d(
                     TAG,
                     "chars status=${statusCharacteristic != null} ip=${wifiIpCharacteristic != null} " +
-                        "cmd=${commandCharacteristic != null}",
+                        "cmd=${commandCharacteristic != null} time=${timeCharacteristic != null}",
                 )
 
                 // Report the link first: the phone is connected whether or not
@@ -292,6 +315,30 @@ class OpenMicBleClient(
 
     fun requestRecordOff() = writeCommand("REC_OFF")
 
+    /** Send the phone's clock to the device, as Unix seconds UTC.
+     *
+     *  The phone's time is normally network synchronised, and unlike NTP it is
+     *  available with no WiFi, which is why this fixes the recording file names
+     *  even when the device never joins a network. The device applies it with
+     *  settimeofday() and still formats names using its own time zone, so this
+     *  corrects the clock but not the zone.
+     *
+     *  Silent on failure by design: a clock that could not be set is not worth
+     *  an error dialog, and the next connection retries it. */
+    fun sendTime() {
+        val characteristic = timeCharacteristic ?: return
+        if (gatt == null) return
+        val seconds = System.currentTimeMillis() / 1000L
+        val value = java.nio.ByteBuffer.allocate(4)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .putInt(seconds.toInt())
+            .array()
+        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        characteristic.value = value
+        runCatching { gatt?.writeCharacteristic(characteristic) }
+            .onFailure { Log.w(TAG, "time sync write failed", it) }
+    }
+
     /** Write one control command.
      *
      *  Every failure path reports through onBleCommandResult, because a button
@@ -398,6 +445,7 @@ class OpenMicBleClient(
         statusCharacteristic = null
         wifiIpCharacteristic = null
         commandCharacteristic = null
+        timeCharacteristic = null
         lastStatus = null
         discoveryStarted = false
     }
@@ -411,6 +459,7 @@ class OpenMicBleClient(
         val STATUS_CHARACTERISTIC: UUID = UUID.fromString("0000fff1-0000-1000-8000-00805f9b34fb")
         val WIFI_IP_CHARACTERISTIC: UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
         val COMMAND_CHARACTERISTIC: UUID = UUID.fromString("0000fff3-0000-1000-8000-00805f9b34fb")
+        val TIME_CHARACTERISTIC: UUID = UUID.fromString("0000fff4-0000-1000-8000-00805f9b34fb")
         val CLIENT_CHARACTERISTIC_CONFIGURATION: UUID =
             UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }

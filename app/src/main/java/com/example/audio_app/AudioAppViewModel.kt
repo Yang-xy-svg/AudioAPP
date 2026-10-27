@@ -119,6 +119,10 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                         notice = "蓝牙待机连接已建立",
                     )
                 }
+                // Set the device clock on every connection: recording file names
+                // are built from it, and the device has no other reliable time
+                // source when it is away from WiFi.
+                bleClient.sendTime()
             }
 
             override fun onBleDisconnected() {

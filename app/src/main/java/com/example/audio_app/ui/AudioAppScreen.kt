@@ -450,11 +450,25 @@ private fun BleStandbyCard(
                             status.sdPresent?.let {
                                 "SD 卡：${if (it) if (status.sdMounted == true) "已挂载" else "未挂载" else "未插入"}"
                             },
-                            status.batteryMv?.let { "电池：${"%.2f".format(it / 1000.0)} V" },
                             status.wifiIp?.let { "Wi-Fi：$it" },
                         ).joinToString("  ·  "),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    // Battery: percentage, voltage and charge state together.
+                    // The percentage alone would be misleading, because a linear
+                    // map of a lithium cell's voltage reads high mid-range and
+                    // higher still while charging.
+                    Text(
+                        text = batteryLine(status),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = when {
+                            status.charging -> MaterialTheme.colorScheme.primary
+                            (status.batteryPercent ?: 100) < 15 -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurface
+                        },
                     )
 
                     // Boot-time microphone self test. This is the check that
@@ -551,6 +565,38 @@ private fun micStateText(state: MicState): String = when (state) {
     MicState.FAIL -> "异常"
     MicState.UNTESTED -> "检测中"
     MicState.UNKNOWN -> "未知"
+}
+
+/** "电池：78%  ·  3.88 V  ·  ⚡ 充电中"
+ *
+ *  Voltage is shown next to the percentage on purpose: the percentage comes from
+ *  a straight line between 3.1 V and 4.1 V, and a lithium cell is not linear, so
+ *  the number is optimistic in the middle of the range. The raw voltage lets the
+ *  reader see through that. */
+private fun batteryLine(status: OpenMicBleStatus): String {
+    val percent = status.batteryPercent
+    val mv = status.batteryMv
+    val state = when {
+        status.charging -> "⚡ 充电中"
+        status.usbPower -> "已接电源"
+        else -> null
+    }
+    if (mv == null) {
+        // No reading happens while the device is charging on some boards, and
+        // before the first ADC sample. Say which rather than showing nothing.
+        return state?.let { "电池：$it" } ?: "电池：—"
+    }
+    return buildString {
+        append("电池：")
+        if (percent != null) append("$percent%")
+        append("  ·  ")
+        append("%.2f".format(mv / 1000.0))
+        append(" V")
+        if (state != null) {
+            append("  ·  ")
+            append(state)
+        }
+    }
 }
 
 @Composable
