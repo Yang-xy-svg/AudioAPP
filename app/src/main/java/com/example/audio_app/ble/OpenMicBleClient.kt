@@ -16,12 +16,28 @@ import android.util.Log
 import org.json.JSONObject
 import java.util.UUID
 
+/** Result of the microphone self test the firmware runs once at boot.
+ *  UNTESTED means the test had not finished when this status was read, which is
+ *  not a fault - a phone that connects quickly would otherwise see FAIL. */
+enum class MicState { OK, FAIL, UNTESTED, UNKNOWN;
+    companion object {
+        fun from(value: String?): MicState = when (value?.uppercase()) {
+            "OK" -> OK
+            "FAIL" -> FAIL
+            "UNTESTED" -> UNTESTED
+            else -> UNKNOWN
+        }
+    }
+}
+
 data class OpenMicBleStatus(
     val recording: Boolean,
     val sdPresent: Boolean?,
     val sdMounted: Boolean?,
     val batteryMv: Int?,
     val wifiIp: String?,
+    val micLeft: MicState = MicState.UNKNOWN,
+    val micRight: MicState = MicState.UNKNOWN,
 ) {
     companion object {
         fun parse(json: String): OpenMicBleStatus {
@@ -37,6 +53,10 @@ data class OpenMicBleStatus(
                 sdMounted = sd == "MOUNTED",
                 batteryMv = obj.optInt("battery_mv", -1).takeIf { it > 0 },
                 wifiIp = obj.optString("wifi", "").trim().ifBlank { null },
+                // optString's two-arg form takes a non-null fallback, so map a
+                // missing field to blank first and treat that as "unknown".
+                micLeft = MicState.from(obj.optString("mic_l", "").ifBlank { null }),
+                micRight = MicState.from(obj.optString("mic_r", "").ifBlank { null }),
             )
         }
     }
@@ -48,6 +68,11 @@ interface OpenMicBleListener {
     fun onBleDisconnected()
     fun onBleStatus(status: OpenMicBleStatus)
     fun onBleError(message: String)
+
+    /** Outcome of a written control command. success is only reported once the
+     *  ATT write has been acknowledged, or refused, by the device - a true
+     *  return from writeCharacteristic() alone only means "queued". */
+    fun onBleCommandResult(command: String, success: Boolean, reason: String?)
 }
 
 class OpenMicBleClient(
@@ -65,6 +90,9 @@ class OpenMicBleClient(
     private var isScanning = false
     private var lastStatus: OpenMicBleStatus? = null
     private var discoveryStarted = false
+    /** Command awaiting its ATT write acknowledgement, so the result reported
+     *  from onCharacteristicWrite can name the command that was sent. */
+    private var pendingCommand: String? = null
     private val handler = Handler(Looper.getMainLooper())
     private val discoverFallback = Runnable { discoverServices() }
     private val scanTimeout = Runnable {
@@ -111,6 +139,11 @@ class OpenMicBleClient(
                 handler.postDelayed(discoverFallback, MTU_TIMEOUT_MS)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 handler.removeCallbacks(discoverFallback)
+                // A write still awaiting acknowledgement will never get one now.
+                pendingCommand?.let { pending ->
+                    pendingCommand = null
+                    listener.onBleCommandResult(pending, false, "连接已断开")
+                }
                 closeGatt()
                 listener.onBleDisconnected()
             }
@@ -189,8 +222,17 @@ class OpenMicBleClient(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                listener.onBleError("蓝牙指令发送失败（$status）")
+            val command = pendingCommand ?: return
+            pendingCommand = null
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                // The device accepted the write. Note this still does not prove
+                // it acted on the command; that shows up in the next status
+                // notification, which is what the UI waits for.
+                listener.onBleCommandResult(command, true, null)
+            } else {
+                // A firmware that does not know the command answers with an ATT
+                // error (0x13), which arrives here as a non-success status.
+                listener.onBleCommandResult(command, false, "录音卡拒绝了指令（$status）")
             }
         }
     }
@@ -242,11 +284,46 @@ class OpenMicBleClient(
         }
     }
 
-    fun requestWifiOn() {
-        val characteristic = commandCharacteristic ?: return
-        characteristic.value = "WIFI_ON".toByteArray(Charsets.UTF_8)
+    fun requestWifiOn() = writeCommand("WIFI_ON")
+
+    fun requestWifiOff() = writeCommand("WIFI_OFF")
+
+    fun requestRecordOn() = writeCommand("REC_ON")
+
+    fun requestRecordOff() = writeCommand("REC_OFF")
+
+    /** Write one control command.
+     *
+     *  Every failure path reports through onBleCommandResult, because a button
+     *  that does nothing and says nothing cannot be diagnosed: the fault could
+     *  be a missing characteristic, a refused write, an unknown command, or a
+     *  status notification that never arrived, and those need different fixes.
+     *
+     *  The final verdict comes from onCharacteristicWrite: this call only queues
+     *  the write, and a true return does not mean the device accepted it. */
+    private fun writeCommand(command: String) {
+        val characteristic = commandCharacteristic
+        if (characteristic == null) {
+            listener.onBleCommandResult(command, false, "蓝牙指令通道尚未就绪")
+            return
+        }
+        if (gatt == null) {
+            listener.onBleCommandResult(command, false, "蓝牙未连接")
+            return
+        }
+        pendingCommand = command
+        characteristic.value = command.toByteArray(Charsets.UTF_8)
         characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        runCatching { gatt?.writeCharacteristic(characteristic) }
+        val queued = runCatching { gatt?.writeCharacteristic(characteristic) ?: false }
+            .getOrElse { error ->
+                pendingCommand = null
+                listener.onBleCommandResult(command, false, "发送失败：${error.message ?: "未知错误"}")
+                return
+            }
+        if (!queued) {
+            pendingCommand = null
+            listener.onBleCommandResult(command, false, "发送失败")
+        }
     }
 
     fun disconnect() {

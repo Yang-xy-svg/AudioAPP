@@ -43,6 +43,9 @@ data class AudioUiState(
     val bleState: BleLinkState = BleLinkState.IDLE,
     val bleDeviceName: String? = null,
     val bleStatus: OpenMicBleStatus? = null,
+    /** Command sent to the device and not yet confirmed by a write
+     *  acknowledgement; the buttons are disabled while this is set. */
+    val pendingCommand: String? = null,
 )
 
 enum class BleLinkState {
@@ -155,6 +158,27 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }
+
+            override fun onBleCommandResult(command: String, success: Boolean, reason: String?) {
+                // Deliberately not routed through onBleError: a refused command
+                // does not mean the link dropped, and marking it disconnected
+                // here would tear down a working connection.
+                _state.update {
+                    if (success) {
+                        it.copy(
+                            pendingCommand = null,
+                            error = null,
+                            notice = "指令已发送，等待录音卡确认…",
+                        )
+                    } else {
+                        it.copy(
+                            pendingCommand = null,
+                            error = reason ?: "指令发送失败",
+                            notice = null,
+                        )
+                    }
+                }
+            }
             },
         )
         if (initialAddress.isNotBlank()) {
@@ -187,6 +211,17 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun querySdCard() {
+        // Recording turns WiFi off on the device, so an HTTP attempt now would
+        // only sit there until the connect timeout expires. Say so instead.
+        if (_state.value.bleStatus?.recording == true) {
+            _state.update {
+                it.copy(
+                    error = null,
+                    notice = "录音卡正在录音，录音期间 WiFi 已关闭。请先停止录音，再查询 SD 卡。",
+                )
+            }
+            return
+        }
         if (_state.value.bleState == BleLinkState.CONNECTED) {
             val ip = _state.value.bleStatus?.wifiIp
             if (!ip.isNullOrBlank()) {
@@ -205,6 +240,34 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
         }
         val address = _state.value.connectedAddress ?: _state.value.address
         connect(address)
+    }
+
+    /** Ask the device to start recording over BLE.
+     *
+     *  Same effect as a short button press; the device stops WiFi while
+     *  recording, so the WiFi side of this app is unavailable until recording
+     *  stops. The button state is never set optimistically - it follows the
+     *  recording flag the device reports back. */
+    fun startRecording() {
+        if (_state.value.bleState != BleLinkState.CONNECTED) {
+            _state.update { it.copy(error = "请先连接录音卡的蓝牙", notice = null) }
+            return
+        }
+        if (_state.value.bleStatus?.recording == true) return
+        if (_state.value.pendingCommand != null) return
+        _state.update { it.copy(pendingCommand = "REC_ON", error = null, notice = null) }
+        bleClient.requestRecordOn()
+    }
+
+    fun stopRecording() {
+        if (_state.value.bleState != BleLinkState.CONNECTED) {
+            _state.update { it.copy(error = "请先连接录音卡的蓝牙", notice = null) }
+            return
+        }
+        if (_state.value.bleStatus?.recording == false) return
+        if (_state.value.pendingCommand != null) return
+        _state.update { it.copy(pendingCommand = "REC_OFF", error = null, notice = null) }
+        bleClient.requestRecordOff()
     }
 
     fun startBle() {
@@ -238,6 +301,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 bleState = BleLinkState.IDLE,
                 bleDeviceName = null,
                 bleStatus = null,
+                pendingCommand = null,
                 notice = "蓝牙待机连接已停止",
             )
         }

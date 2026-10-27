@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +57,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio_app.AudioAppViewModel
 import com.example.audio_app.AudioUiState
 import com.example.audio_app.BleLinkState
+import com.example.audio_app.ble.MicState
 import com.example.audio_app.ble.OpenMicBleStatus
 import com.example.audio_app.data.DownloadState
 import com.example.audio_app.data.OpenMicProtocol
@@ -103,6 +105,8 @@ fun AudioAppScreen(viewModel: AudioAppViewModel) {
             if (hasBlePermissions) viewModel.startBle() else permissionLauncher.launch(blePermissions)
         },
         onStopBle = viewModel::stopBle,
+        onStartRecording = viewModel::startRecording,
+        onStopRecording = viewModel::stopRecording,
         onDownload = viewModel::download,
         onDownloadAndPlay = viewModel::downloadAndPlay,
         onTogglePlayback = viewModel::togglePlayback,
@@ -121,6 +125,8 @@ private fun AudioAppContent(
     onDiscover: () -> Unit,
     onStartBle: () -> Unit,
     onStopBle: () -> Unit,
+    onStartRecording: () -> Unit,
+    onStopRecording: () -> Unit,
     onDownload: (Recording) -> Unit,
     onDownloadAndPlay: (Recording) -> Unit,
     onTogglePlayback: (Recording) -> Unit,
@@ -174,6 +180,8 @@ private fun AudioAppContent(
                     state = state,
                     onStartBle = onStartBle,
                     onStopBle = onStopBle,
+                    onStartRecording = onStartRecording,
+                    onStopRecording = onStopRecording,
                 )
             }
 
@@ -394,6 +402,8 @@ private fun BleStandbyCard(
     state: AudioUiState,
     onStartBle: () -> Unit,
     onStopBle: () -> Unit,
+    onStartRecording: () -> Unit,
+    onStopRecording: () -> Unit,
 ) {
     Card(
         colors = CardDefaults.cardColors(
@@ -446,6 +456,59 @@ private fun BleStandbyCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+
+                    // Boot-time microphone self test. This is the check that
+                    // explains a silent recording, so it is worth showing even
+                    // though it only reflects the state at power on.
+                    val micWarn = status.micLeft == MicState.FAIL || status.micRight == MicState.FAIL
+                    Text(
+                        text = "麦克风自检（开机时）：左 ${micStateText(status.micLeft)}" +
+                            "  ·  右 ${micStateText(status.micRight)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (micWarn) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+
+                    val busy = state.pendingCommand != null
+                    Button(
+                        onClick = if (status.recording) onStopRecording else onStartRecording,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !busy && (status.recording || status.sdMounted == true),
+                        colors = if (status.recording) {
+                            ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            )
+                        } else {
+                            ButtonDefaults.buttonColors()
+                        },
+                    ) {
+                        Text(
+                            when {
+                                busy && state.pendingCommand == "REC_ON" -> "正在开始录音…"
+                                busy && state.pendingCommand == "REC_OFF" -> "正在停止录音…"
+                                status.recording -> "停止录音"
+                                else -> "开始录音"
+                            },
+                        )
+                    }
+                    if (!busy && !status.recording && status.sdMounted != true) {
+                        Text(
+                            text = "SD 卡未挂载，无法开始录音",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (status.recording) {
+                        Text(
+                            text = "录音期间录音卡会关闭 WiFi，此时无法查询或下载文件。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
 
@@ -481,6 +544,13 @@ private fun bleStateText(state: AudioUiState): String {
         BleLinkState.CONNECTED -> "蓝牙已连接，录音状态实时可见"
         BleLinkState.DISCONNECTED -> "连接已断开，可重新连接"
     }
+}
+
+private fun micStateText(state: MicState): String = when (state) {
+    MicState.OK -> "正常"
+    MicState.FAIL -> "异常"
+    MicState.UNTESTED -> "检测中"
+    MicState.UNKNOWN -> "未知"
 }
 
 @Composable
@@ -751,6 +821,8 @@ private fun AudioAppPreview() {
             onDiscover = {},
             onStartBle = {},
             onStopBle = {},
+            onStartRecording = {},
+            onStopRecording = {},
             onDownload = {},
             onDownloadAndPlay = {},
             onTogglePlayback = {},
