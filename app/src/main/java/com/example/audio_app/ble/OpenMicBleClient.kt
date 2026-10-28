@@ -323,20 +323,17 @@ class OpenMicBleClient(
      *  settimeofday() and still formats names using its own time zone, so this
      *  corrects the clock but not the zone.
      *
+     *  Sent over the command characteristic rather than the dedicated time one
+     *  that the firmware also exposes: Android caches a device's GATT table, so
+     *  a phone that connected before that characteristic existed never sees it
+     *  and the clock would never be set. The command characteristic exists in
+     *  every build, so this path always works.
+     *
      *  Silent on failure by design: a clock that could not be set is not worth
      *  an error dialog, and the next connection retries it. */
     fun sendTime() {
-        val characteristic = timeCharacteristic ?: return
-        if (gatt == null) return
-        val seconds = System.currentTimeMillis() / 1000L
-        val value = java.nio.ByteBuffer.allocate(4)
-            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            .putInt(seconds.toInt())
-            .array()
-        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-        characteristic.value = value
-        runCatching { gatt?.writeCharacteristic(characteristic) }
-            .onFailure { Log.w(TAG, "time sync write failed", it) }
+        if (gatt == null || commandCharacteristic == null) return
+        writeCommand("TIME:${System.currentTimeMillis() / 1000L}")
     }
 
     /** Write one control command.

@@ -164,6 +164,11 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             }
 
             override fun onBleCommandResult(command: String, success: Boolean, reason: String?) {
+                // The clock sync travels over the command channel to work around
+                // Android caching the GATT table, but it is not something the
+                // user asked for: reporting it would put "waiting for the
+                // recorder to confirm" on screen every time the app connects.
+                if (command.startsWith("TIME:")) return
                 // Deliberately not routed through onBleError: a refused command
                 // does not mean the link dropped, and marking it disconnected
                 // here would tear down a working connection.
