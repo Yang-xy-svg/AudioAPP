@@ -37,6 +37,10 @@ data class AudioUiState(
     val usingCachedLibrary: Boolean = false,
     val playingName: String? = null,
     val isPlaying: Boolean = false,
+    /** Playback position and length of the file named by playingName, in
+     *  milliseconds. Zero length means the file is not prepared yet. */
+    val playbackPositionMs: Int = 0,
+    val playbackDurationMs: Int = 0,
     val error: String? = null,
     val notice: String? = null,
     val bleSupported: Boolean = true,
@@ -76,6 +80,17 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
         context = application,
         onStateChanged = { name, playing ->
             _state.update { it.copy(playingName = name, isPlaying = playing) }
+        },
+        onProgress = { name, position, duration ->
+            _state.update {
+                if (name != null && name == it.playingName) {
+                    it.copy(playbackPositionMs = position, playbackDurationMs = duration)
+                } else {
+                    // Progress for a file that is no longer loaded: drop it
+                    // rather than leaving a stale slider behind.
+                    it.copy(playbackPositionMs = 0, playbackDurationMs = 0)
+                }
+            }
         },
         onError = { message ->
             _state.update { it.copy(error = message) }
@@ -388,6 +403,16 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
         } else {
             playback.play(repository.fileFor(recording.name), recording.name)
         }
+    }
+
+    /** Move the playback position of one recording to a fraction of its length.
+     *
+     *  Ignored unless that recording is the one loaded in the player: the slider
+     *  only appears on that card, but a stale drag can still arrive while a
+     *  different file starts. */
+    fun seekPlayback(recording: Recording, fraction: Float) {
+        if (_state.value.playingName != recording.name) return
+        playback.seekTo(fraction)
     }
 
     fun deleteCached(recording: Recording) {

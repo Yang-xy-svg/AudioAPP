@@ -35,12 +35,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -110,6 +112,7 @@ fun AudioAppScreen(viewModel: AudioAppViewModel) {
         onDownload = viewModel::download,
         onDownloadAndPlay = viewModel::downloadAndPlay,
         onTogglePlayback = viewModel::togglePlayback,
+        onSeek = viewModel::seekPlayback,
         onDeleteCached = viewModel::deleteCached,
         onDismissFeedback = viewModel::clearFeedback,
     )
@@ -130,6 +133,7 @@ private fun AudioAppContent(
     onDownload: (Recording) -> Unit,
     onDownloadAndPlay: (Recording) -> Unit,
     onTogglePlayback: (Recording) -> Unit,
+    onSeek: (Recording, Float) -> Unit,
     onDeleteCached: (Recording) -> Unit,
     onDismissFeedback: () -> Unit,
 ) {
@@ -251,9 +255,12 @@ private fun AudioAppContent(
                     transfer = state.transfers[recording.name],
                     playingName = state.playingName,
                     isPlaying = state.isPlaying,
+                    playbackPositionMs = state.playbackPositionMs,
+                    playbackDurationMs = state.playbackDurationMs,
                     onDownload = { onDownload(recording) },
                     onDownloadAndPlay = { onDownloadAndPlay(recording) },
                     onTogglePlayback = { onTogglePlayback(recording) },
+                    onSeek = { fraction -> onSeek(recording, fraction) },
                     onDelete = { deleteTarget = recording },
                 )
             }
@@ -599,6 +606,72 @@ private fun batteryLine(status: OpenMicBleStatus): String {
     }
 }
 
+/** Position slider for the recording that is currently loaded.
+ *
+ *  Keeps its own value while the user drags: position updates arrive four times
+ *  a second, and letting them through mid-drag would fight the thumb. The seek
+ *  is issued only when the drag ends, so scrubbing a long file does not queue
+ *  dozens of seeks. */
+@Composable
+private fun PlaybackScrubber(
+    positionMs: Int,
+    durationMs: Int,
+    onSeek: (Float) -> Unit,
+) {
+    var dragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    val reportedFraction = if (durationMs > 0) {
+        (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val fraction = if (dragging) dragFraction else reportedFraction
+    val shownPosition = if (dragging) (durationMs * dragFraction).toInt() else positionMs
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Slider(
+            value = fraction,
+            onValueChange = {
+                dragging = true
+                dragFraction = it
+            },
+            onValueChangeFinished = {
+                dragging = false
+                onSeek(dragFraction)
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = formatPlaybackTime(shownPosition),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = formatPlaybackTime(durationMs),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** "1:05" or "1:02:03" for a duration in milliseconds. */
+private fun formatPlaybackTime(milliseconds: Int): String {
+    val totalSeconds = milliseconds.coerceAtLeast(0) / 1000
+    val hours = totalSeconds / 3600
+    val minutes = (totalSeconds % 3600) / 60
+    val seconds = totalSeconds % 60
+    return if (hours > 0) {
+        "%d:%02d:%02d".format(hours, minutes, seconds)
+    } else {
+        "%d:%02d".format(minutes, seconds)
+    }
+}
+
 @Composable
 private fun RecordingCard(
     recording: Recording,
@@ -606,9 +679,12 @@ private fun RecordingCard(
     transfer: DownloadState?,
     playingName: String?,
     isPlaying: Boolean,
+    playbackPositionMs: Int,
+    playbackDurationMs: Int,
     onDownload: () -> Unit,
     onDownloadAndPlay: () -> Unit,
     onTogglePlayback: () -> Unit,
+    onSeek: (Float) -> Unit,
     onDelete: () -> Unit,
 ) {
     val isCurrent = playingName == recording.name
@@ -688,6 +764,14 @@ private fun RecordingCard(
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (isCurrent && playbackDurationMs > 0) {
+                PlaybackScrubber(
+                    positionMs = playbackPositionMs,
+                    durationMs = playbackDurationMs,
+                    onSeek = onSeek,
                 )
             }
 
@@ -872,6 +956,7 @@ private fun AudioAppPreview() {
             onDownload = {},
             onDownloadAndPlay = {},
             onTogglePlayback = {},
+            onSeek = { _, _ -> },
             onDeleteCached = {},
             onDismissFeedback = {},
         )
