@@ -30,6 +30,21 @@ enum class MicState { OK, FAIL, UNTESTED, UNKNOWN;
     }
 }
 
+/** What the device says the WiFi radio is doing.
+ *
+ *  [UNKNOWN] means the firmware predates the field, in which case the only
+ *  signal available is whether an address was reported. */
+enum class WifiState { OFF, CONNECTING, ON, UNKNOWN;
+    companion object {
+        fun from(value: String?): WifiState = when (value?.uppercase()) {
+            "OFF" -> OFF
+            "CONNECTING" -> CONNECTING
+            "ON" -> ON
+            else -> UNKNOWN
+        }
+    }
+}
+
 data class OpenMicBleStatus(
     val recording: Boolean,
     val sdPresent: Boolean?,
@@ -40,6 +55,7 @@ data class OpenMicBleStatus(
     val micRight: MicState = MicState.UNKNOWN,
     val charging: Boolean = false,
     val usbPower: Boolean = false,
+    val wifiState: WifiState = WifiState.UNKNOWN,
 ) {
     /** Battery percentage for display.
      *
@@ -78,6 +94,18 @@ data class OpenMicBleStatus(
                 // Absent in older firmware, which simply means "not reported".
                 charging = obj.optInt("charging", 0) != 0,
                 usbPower = obj.optInt("usb", 0) != 0,
+                // Older firmware has no wifi_state. Fall back to whether an
+                // address arrived, which is the best that can be inferred.
+                wifiState = WifiState.from(obj.optString("wifi_state", "").ifBlank { null })
+                    .let {
+                        if (it != WifiState.UNKNOWN) {
+                            it
+                        } else if (!obj.optString("wifi", "").trim().isBlank()) {
+                            WifiState.ON
+                        } else {
+                            WifiState.UNKNOWN
+                        }
+                    },
             )
         }
     }
@@ -314,6 +342,24 @@ class OpenMicBleClient(
     fun requestRecordOn() = writeCommand("REC_ON")
 
     fun requestRecordOff() = writeCommand("REC_OFF")
+
+    /** Ask the device to start its own configuration hotspot.
+     *
+     *  The firmware starts this access point on its own only when joining a
+     *  network fails, which never happens while the radio is deliberately off.
+     *  This is the way to reach its web interface when the radio is down. */
+    fun requestAccessPointOn() = writeCommand("AP_ON")
+
+    fun requestAccessPointOff() = writeCommand("AP_OFF")
+
+    /** Hand the device a network to join, as "WIFI_SET:<ssid>,<password>".
+     *
+     *  Carried over the command channel rather than the web page because the
+     *  whole point is to configure a device that is not on a network yet. An
+     *  empty password is passed through: open networks exist. */
+    fun sendWifiCredentials(ssid: String, password: String) {
+        writeCommand("WIFI_SET:${ssid.trim()},${password}")
+    }
 
     /** Send the phone's clock to the device, as Unix seconds UTC.
      *

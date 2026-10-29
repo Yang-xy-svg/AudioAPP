@@ -11,6 +11,7 @@ import com.example.audio_app.data.Recording
 import com.example.audio_app.ble.OpenMicBleClient
 import com.example.audio_app.ble.OpenMicBleListener
 import com.example.audio_app.ble.OpenMicBleStatus
+import com.example.audio_app.ble.WifiState
 import com.example.audio_app.discovery.DeviceDiscovery
 import com.example.audio_app.playback.AudioPlaybackController
 import kotlinx.coroutines.CancellationException
@@ -253,6 +254,18 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 return
             }
             autoQueryOnWifi = true
+            // Distinguish "radio off" from "radio up but no address yet": only
+            // the first one needs a WIFI_ON. Asking again while the device is
+            // already connecting would restart the association.
+            if (_state.value.bleStatus?.wifiState == WifiState.CONNECTING) {
+                _state.update {
+                    it.copy(
+                        error = null,
+                        notice = "录音卡正在连接 Wi-Fi，稍后自动查询…",
+                    )
+                }
+                return
+            }
             bleClient.requestWifiOn()
             _state.update {
                 it.copy(
@@ -281,6 +294,45 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
         if (_state.value.pendingCommand != null) return
         _state.update { it.copy(pendingCommand = "REC_ON", error = null, notice = null) }
         bleClient.requestRecordOn()
+    }
+
+    /** Hand the device a network to join.
+     *
+     *  The credentials go over BLE so this works on a device that is not on any
+     *  network yet, which is the whole reason the radio can default to off. */
+    fun sendWifiCredentials(ssid: String, password: String) {
+        if (_state.value.bleState != BleLinkState.CONNECTED) {
+            _state.update { it.copy(error = "请先连接录音卡的蓝牙", notice = null) }
+            return
+        }
+        if (ssid.isBlank()) {
+            _state.update { it.copy(error = "WiFi 名称不能为空", notice = null) }
+            return
+        }
+        if (ssid.length > 32) {
+            _state.update { it.copy(error = "WiFi 名称超过 32 个字符", notice = null) }
+            return
+        }
+        if (password.length > 63) {
+            _state.update { it.copy(error = "WiFi 密码超过 63 个字符", notice = null) }
+            return
+        }
+        _state.update { it.copy(pendingCommand = "WIFI_SET", error = null, notice = null) }
+        bleClient.sendWifiCredentials(ssid, password)
+    }
+
+    /** Ask the device to bring up its configuration access point.
+     *
+     *  Needed because the firmware starts that hotspot by itself only when
+     *  joining a network fails, and a device whose radio is off never fails. */
+    fun requestAccessPoint() {
+        if (_state.value.bleState != BleLinkState.CONNECTED) {
+            _state.update { it.copy(error = "请先连接录音卡的蓝牙", notice = null) }
+            return
+        }
+        if (_state.value.pendingCommand != null) return
+        _state.update { it.copy(pendingCommand = "AP_ON", error = null, notice = null) }
+        bleClient.requestAccessPointOn()
     }
 
     fun stopRecording() {

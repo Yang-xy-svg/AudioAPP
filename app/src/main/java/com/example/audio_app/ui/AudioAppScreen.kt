@@ -61,6 +61,7 @@ import com.example.audio_app.AudioUiState
 import com.example.audio_app.BleLinkState
 import com.example.audio_app.ble.MicState
 import com.example.audio_app.ble.OpenMicBleStatus
+import com.example.audio_app.ble.WifiState
 import com.example.audio_app.data.DownloadState
 import com.example.audio_app.data.OpenMicProtocol
 import com.example.audio_app.data.Recording
@@ -113,6 +114,8 @@ fun AudioAppScreen(viewModel: AudioAppViewModel) {
         onDownloadAndPlay = viewModel::downloadAndPlay,
         onTogglePlayback = viewModel::togglePlayback,
         onSeek = viewModel::seekPlayback,
+        onSendWifiCredentials = viewModel::sendWifiCredentials,
+        onRequestAccessPoint = viewModel::requestAccessPoint,
         onDeleteCached = viewModel::deleteCached,
         onDismissFeedback = viewModel::clearFeedback,
     )
@@ -134,10 +137,13 @@ private fun AudioAppContent(
     onDownloadAndPlay: (Recording) -> Unit,
     onTogglePlayback: (Recording) -> Unit,
     onSeek: (Recording, Float) -> Unit,
+    onSendWifiCredentials: (String, String) -> Unit,
+    onRequestAccessPoint: () -> Unit,
     onDeleteCached: (Recording) -> Unit,
     onDismissFeedback: () -> Unit,
 ) {
     var deleteTarget by remember { mutableStateOf<Recording?>(null) }
+    var wifiDialogOpen by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -186,6 +192,8 @@ private fun AudioAppContent(
                     onStopBle = onStopBle,
                     onStartRecording = onStartRecording,
                     onStopRecording = onStopRecording,
+                    onRequestAccessPoint = onRequestAccessPoint,
+                    onOpenWifiDialog = { wifiDialogOpen = true },
                 )
             }
 
@@ -300,6 +308,81 @@ private fun AudioAppContent(
             },
         )
     }
+
+    if (wifiDialogOpen) {
+        WifiSetupDialog(
+            onDismiss = { wifiDialogOpen = false },
+            onConfirm = { ssid, password ->
+                wifiDialogOpen = false
+                onSendWifiCredentials(ssid, password)
+            },
+        )
+    }
+}
+
+/** Asks for a network and hands it to the device over BLE.
+ *
+ *  The password field is masked but not otherwise validated: an empty one is
+ *  allowed because open networks exist, and only the device can say whether the
+ *  credentials are right. */
+@Composable
+private fun WifiSetupDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String, String) -> Unit,
+) {
+    var ssid by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("设置录音卡的 WiFi") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "通过蓝牙把网络名称和密码写给录音卡。密码留空表示开放网络。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = ssid,
+                    onValueChange = { ssid = it },
+                    label = { Text("WiFi 名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    visualTransformation = if (passwordVisible) {
+                        androidx.compose.ui.text.input.VisualTransformation.None
+                    } else {
+                        androidx.compose.ui.text.input.PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        TextButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Text(if (passwordVisible) "隐藏" else "显示")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(ssid, password) },
+                enabled = ssid.isNotBlank(),
+            ) {
+                Text("发送")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
 }
 
 @Composable
@@ -407,6 +490,8 @@ private fun ConnectionCard(
 @Composable
 private fun BleStandbyCard(
     state: AudioUiState,
+    onRequestAccessPoint: () -> Unit,
+    onOpenWifiDialog: () -> Unit,
     onStartBle: () -> Unit,
     onStopBle: () -> Unit,
     onStartRecording: () -> Unit,
@@ -457,7 +542,7 @@ private fun BleStandbyCard(
                             status.sdPresent?.let {
                                 "SD 卡：${if (it) if (status.sdMounted == true) "已挂载" else "未挂载" else "未插入"}"
                             },
-                            status.wifiIp?.let { "Wi-Fi：$it" },
+                            "Wi-Fi：${wifiStateText(status)}",
                         ).joinToString("  ·  "),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -529,6 +614,34 @@ private fun BleStandbyCard(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+
+                    // The radio is off by default, so a device that has never
+                    // been told which network to join needs a way in. The
+                    // credentials travel over BLE for exactly that reason.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenWifiDialog,
+                            modifier = Modifier.weight(1f),
+                            enabled = !busy,
+                        ) {
+                            Text("设置 WiFi")
+                        }
+                        OutlinedButton(
+                            onClick = onRequestAccessPoint,
+                            modifier = Modifier.weight(1f),
+                            enabled = !busy,
+                        ) {
+                            Text(
+                                when {
+                                    busy && state.pendingCommand == "AP_ON" -> "正在开启热点…"
+                                    else -> "开启热点"
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -670,6 +783,16 @@ private fun formatPlaybackTime(milliseconds: Int): String {
     } else {
         "%d:%02d".format(minutes, seconds)
     }
+}
+
+/** "已关闭" and "连接中" both have no address, so the state has to come from the
+ *  device rather than from an empty IP. Firmware without the field falls back to
+ *  whatever an empty address implies. */
+private fun wifiStateText(status: OpenMicBleStatus): String = when (status.wifiState) {
+    WifiState.OFF -> "已关闭"
+    WifiState.CONNECTING -> "连接中"
+    WifiState.ON -> status.wifiIp ?: "已连接"
+    WifiState.UNKNOWN -> status.wifiIp ?: "状态未知"
 }
 
 @Composable
@@ -957,6 +1080,8 @@ private fun AudioAppPreview() {
             onDownloadAndPlay = {},
             onTogglePlayback = {},
             onSeek = { _, _ -> },
+            onSendWifiCredentials = { _, _ -> },
+            onRequestAccessPoint = {},
             onDeleteCached = {},
             onDismissFeedback = {},
         )
