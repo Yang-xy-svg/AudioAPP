@@ -146,6 +146,11 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                     it.copy(
                         bleState = BleLinkState.DISCONNECTED,
                         bleStatus = null,
+                        // A command whose write was still in flight will never be
+                        // acknowledged now, and every command button is disabled
+                        // while one is pending. Clearing it here is what stops the
+                        // controls staying grey after the link comes back.
+                        pendingCommand = null,
                         error = null,
                         notice = "蓝牙连接已断开，正在重新查找…",
                     )
