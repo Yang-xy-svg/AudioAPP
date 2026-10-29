@@ -548,6 +548,18 @@ private fun BleStandbyCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
+                    // Recording progress. The firmware reports it once a second
+                    // while a file is open, so this ticks on its own without a
+                    // timer on the phone; between a size-limit rollover and the
+                    // next file the segment reads zero and this line disappears.
+                    if (status.recording && status.recordSeg > 0) {
+                        Text(
+                            text = recordProgressLine(status),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+
                     // Battery: percentage, voltage and charge state together.
                     // The percentage alone would be misleading, because a linear
                     // map of a lithium cell's voltage reads high mid-range and
@@ -794,6 +806,17 @@ private fun wifiStateText(status: OpenMicBleStatus): String = when (status.wifiS
     WifiState.ON -> status.wifiIp ?: "已连接"
     WifiState.UNKNOWN -> status.wifiIp ?: "状态未知"
 }
+
+/** "已录 00:12:34 · 第 24 段 · 5.7 MB · 0024-20261029T143000.WAV"
+ *
+ *  The size is the data written, which is what the card reports; the file also
+ *  carries a 44 byte header, so the on-card length is slightly larger. */
+private fun recordProgressLine(status: OpenMicBleStatus): String = listOfNotNull(
+    "已录 ${formatPlaybackTime(status.recordSeconds * 1000)}",
+    "第 ${status.recordSeg} 段",
+    if (status.recordBytes > 0) formatByteCount(status.recordBytes) else null,
+    status.recordFile,
+).joinToString("  ·  ")
 
 @Composable
 private fun RecordingCard(

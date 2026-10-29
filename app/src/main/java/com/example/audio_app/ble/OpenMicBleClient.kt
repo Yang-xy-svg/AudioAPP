@@ -56,6 +56,15 @@ data class OpenMicBleStatus(
     val charging: Boolean = false,
     val usbPower: Boolean = false,
     val wifiState: WifiState = WifiState.UNKNOWN,
+    /** Segment number of the file being written, zero when none is open.
+     *  It also goes to zero briefly during a size-limit rollover, which is why
+     *  the time and the byte count are reported separately rather than derived
+     *  from a single "recording since" timestamp. */
+    val recordSeg: Int = 0,
+    val recordBytes: Long = 0,
+    /** Seconds since the current segment opened. */
+    val recordSeconds: Int = 0,
+    val recordFile: String? = null,
 ) {
     /** Battery percentage for display.
      *
@@ -106,6 +115,12 @@ data class OpenMicBleStatus(
                             WifiState.UNKNOWN
                         }
                     },
+                // Absent in older firmware: the phone then shows only the
+                // recording flag, as it did before.
+                recordSeg = obj.optInt("record_seg", 0),
+                recordBytes = obj.optLong("record_bytes", 0L),
+                recordSeconds = obj.optInt("record_sec", 0),
+                recordFile = obj.optString("record_file", "").trim().ifBlank { null },
             )
         }
     }
