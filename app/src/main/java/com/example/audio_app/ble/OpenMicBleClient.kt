@@ -10,6 +10,8 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.bluetooth.BluetoothStatusCodes
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -164,6 +166,9 @@ class OpenMicBleClient(
     private var discoveryStarted = false
     /** Guards the single retry of a rejected subscription descriptor write. */
     private var descriptorRetried = false
+    /** Steps of the post-discovery sync, run one per gap so that only one GATT
+     *  operation is ever in flight. */
+    private val syncSteps = ArrayDeque<() -> Unit>()
     /** Command awaiting its ATT write acknowledgement, so the result reported
      *  from onCharacteristicWrite can name the command that was sent. */
     private var pendingCommand: String? = null
@@ -210,9 +215,11 @@ class OpenMicBleClient(
                 Log.d(TAG, "requestMtu($REQUESTED_MTU)=$requested")
                 // Do not stall if the peripheral ignores the request.
                 handler.removeCallbacks(discoverFallback)
+                syncSteps.clear()
                 handler.postDelayed(discoverFallback, MTU_TIMEOUT_MS)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 handler.removeCallbacks(discoverFallback)
+                syncSteps.clear()
                 // A write still awaiting acknowledgement will never get one now.
                 pendingCommand?.let { pending ->
                     pendingCommand = null
@@ -255,13 +262,8 @@ class OpenMicBleClient(
                 listener.onBleNotice("无法订阅状态通知：请在手机设置里关闭再打开蓝牙，然后重新连接")
                 return
             }
-            // The device pushes a status as soon as it is subscribed, but ask for
-            // one as well in case that notification is missed. Only the status
-            // characteristic is read: its JSON already carries the address.
-            statusCharacteristic?.let {
-                runCatching { gatt.readCharacteristic(it) }
-                    .onFailure { error -> fail("读取状态失败", error) }
-            }
+            // Nothing to do here: the status is fetched by its own step in
+            // beginStatusSync, so the data does not depend on this write.
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -298,7 +300,7 @@ class OpenMicBleClient(
                 // started notifying. The reads now wait for the descriptor write
                 // to finish, in onDescriptorWrite below.
                 descriptorRetried = false
-                setNotification(statusCharacteristic, true)
+                beginStatusSync()
             } catch (error: Exception) {
                 fail("读取蓝牙服务失败", error)
             }
@@ -484,7 +486,71 @@ class OpenMicBleClient(
         closeGatt()
     }
 
-    private fun setNotification(characteristic: BluetoothGattCharacteristic?, enabled: Boolean) {
+    /** Fetches the status once and tries to enable notifications, one step at a time.
+     *
+     *  Two things make this delicate. Android allows a single GATT operation at a
+     *  time and refuses one issued from inside the discovery callback, so every
+     *  request here is posted and spaced out. And the read and the subscription
+     *  must not depend on each other: reading is what actually delivers the
+     *  numbers, so it has to happen even if the subscription cannot be set up.
+     *  That is why the read is its own step and is repeated at the end as a
+     *  fallback. */
+    private fun beginStatusSync() {
+        syncSteps.clear()
+        syncSteps.addLast { requestStatusRead() }
+        syncSteps.addLast { setNotification(statusCharacteristic, true) }
+        syncSteps.addLast { requestStatusRead() }
+        runNextSyncStep(SUBSCRIBE_START_DELAY_MS)
+    }
+
+    private fun runNextSyncStep(delayMs: Long) {
+        val step = syncSteps.removeFirstOrNull() ?: return
+        handler.postDelayed(
+            {
+                if (gatt != null) {
+                    step()
+                    runNextSyncStep(SUBSCRIBE_STEP_GAP_MS)
+                }
+            },
+            delayMs,
+        )
+    }
+
+    private fun requestStatusRead() {
+        val gatt = gatt ?: return
+        val characteristic = statusCharacteristic ?: return
+        val ok = runCatching { gatt.readCharacteristic(characteristic) }.getOrDefault(false)
+        Log.d(TAG, "read status requested=$ok")
+        if (!ok) {
+            // Refused because the stack was still busy: try once more shortly.
+            handler.postDelayed(
+                {
+                    val retried = runCatching { gatt.readCharacteristic(characteristic) }
+                        .getOrDefault(false)
+                    Log.d(TAG, "read status retried=$retried")
+                },
+                SUBSCRIBE_RETRY_MS,
+            )
+        }
+    }
+
+    /** Enables notifications on one characteristic, retrying while the stack is busy.
+     *
+     *  writeDescriptor returns false when the request cannot be queued, and in
+     *  practice it does so when called straight from the service-discovery
+     *  callback: the stack has not finished that operation yet. Since a status
+     *  notification is the only way this app learns anything about the device, a
+     *  dropped request is retried rather than reported, and the retries are
+     *  spaced out so the previous operation can settle.
+     *
+     *  On Android 13 and later the value-carrying overload is used where it
+     *  exists: the deprecated path sets the value on the descriptor first, which
+     *  newer versions ignore. */
+    private fun setNotification(
+        characteristic: BluetoothGattCharacteristic?,
+        enabled: Boolean,
+        attempt: Int = 0,
+    ) {
         val gatt = gatt ?: return
         val characteristic = characteristic ?: return
         runCatching { gatt.setCharacteristicNotification(characteristic, enabled) }
@@ -497,18 +563,42 @@ class OpenMicBleClient(
             listener.onBleNotice("设备缺少通知配置，无法接收状态")
             return
         }
-        descriptor.value = if (enabled) {
+        val value = if (enabled) {
             BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
         } else {
             BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
         }
-        // The return value matters: false means the request was never queued,
-        // usually because another GATT operation was still running.
-        val queued = runCatching { gatt.writeDescriptor(descriptor) }.getOrDefault(false)
-        Log.d(TAG, "subscribe ${characteristic.uuid} = $enabled queued=$queued")
-        if (!queued) {
-            listener.onBleNotice("无法订阅状态通知：请在手机设置里关闭再打开蓝牙，然后重新连接")
+        val queued: Boolean
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // The value-carrying overload reports a status code rather than a
+            // boolean, and SUCCESS is the one that means "accepted".
+            queued = try {
+                gatt.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
+            } catch (error: Exception) {
+                Log.w(TAG, "writeDescriptor threw", error)
+                false
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            descriptor.value = value
+            queued = try {
+                @Suppress("DEPRECATION")
+                gatt.writeDescriptor(descriptor)
+            } catch (error: Exception) {
+                Log.w(TAG, "writeDescriptor threw", error)
+                false
+            }
         }
+        Log.d(TAG, "subscribe ${characteristic.uuid} = $enabled queued=$queued attempt=$attempt")
+        if (queued) return
+        if (attempt < SUBSCRIBE_MAX_RETRIES) {
+            handler.postDelayed(
+                { setNotification(characteristic, enabled, attempt + 1) },
+                SUBSCRIBE_RETRY_MS,
+            )
+            return
+        }
+        listener.onBleNotice("无法订阅状态通知：请在手机设置里关闭再打开蓝牙，然后重新连接")
     }
 
     private fun handleCharacteristic(characteristic: BluetoothGattCharacteristic, value: ByteArray?) {
@@ -569,6 +659,13 @@ class OpenMicBleClient(
         const val SCAN_TIMEOUT_MS = 12_000L
         const val REQUESTED_MTU = 517
         const val MTU_TIMEOUT_MS = 1_500L
+        /** Delay before subscribing, so the discovery operation is fully done. */
+        const val SUBSCRIBE_START_DELAY_MS = 150L
+        /** Spacing between subscription attempts while the stack is busy. */
+        const val SUBSCRIBE_RETRY_MS = 250L
+        const val SUBSCRIBE_MAX_RETRIES = 4
+        /** Gap between the sync steps; long enough for one GATT operation. */
+        const val SUBSCRIBE_STEP_GAP_MS = 300L
         val SERVICE_UUID: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
         val STATUS_CHARACTERISTIC: UUID = UUID.fromString("0000fff1-0000-1000-8000-00805f9b34fb")
         val WIFI_IP_CHARACTERISTIC: UUID = UUID.fromString("0000fff2-0000-1000-8000-00805f9b34fb")
