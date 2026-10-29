@@ -133,6 +133,13 @@ interface OpenMicBleListener {
     fun onBleStatus(status: OpenMicBleStatus)
     fun onBleError(message: String)
 
+    /** Something the user should act on that does not mean the link is down.
+     *
+     *  Kept separate from onBleError, which marks the connection as lost: a
+     *  failed notification subscription or a refused command leaves a working
+     *  link, and reporting it as a disconnect would strand the UI. */
+    fun onBleNotice(message: String)
+
     /** Outcome of a written control command. success is only reported once the
      *  ATT write has been acknowledged, or refused, by the device - a true
      *  return from writeCharacteristic() alone only means "queued". */
@@ -155,6 +162,8 @@ class OpenMicBleClient(
     private var isScanning = false
     private var lastStatus: OpenMicBleStatus? = null
     private var discoveryStarted = false
+    /** Guards the single retry of a rejected subscription descriptor write. */
+    private var descriptorRetried = false
     /** Command awaiting its ATT write acknowledgement, so the result reported
      *  from onCharacteristicWrite can name the command that was sent. */
     private var pendingCommand: String? = null
@@ -219,6 +228,42 @@ class OpenMicBleClient(
             discoverServices()
         }
 
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int,
+        ) {
+            Log.d(TAG, "descriptor ${descriptor.uuid} status=$status")
+            if (descriptor.uuid != CLIENT_CHARACTERISTIC_CONFIGURATION) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                // The descriptor write is the only way to make the device send a
+                // status, so a rejected one leaves the screen empty. Android
+                // serialises GATT operations, so the usual cause is a request that
+                // arrived while another was in flight; try once more now that the
+                // queue has drained.
+                if (!descriptorRetried) {
+                    descriptorRetried = true
+                    Log.w(TAG, "subscribe rejected ($status), retrying once")
+                    val retried = runCatching { gatt.writeDescriptor(descriptor) }.getOrDefault(false)
+                    if (!retried) {
+                        listener.onBleError(
+                            "无法订阅状态通知：请在手机设置里关闭再打开蓝牙，然后重新连接",
+                        )
+                    }
+                    return
+                }
+                listener.onBleNotice("无法订阅状态通知：请在手机设置里关闭再打开蓝牙，然后重新连接")
+                return
+            }
+            // The device pushes a status as soon as it is subscribed, but ask for
+            // one as well in case that notification is missed. Only the status
+            // characteristic is read: its JSON already carries the address.
+            statusCharacteristic?.let {
+                runCatching { gatt.readCharacteristic(it) }
+                    .onFailure { error -> fail("读取状态失败", error) }
+            }
+        }
+
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             Log.d(TAG, "services discovered status=$status")
             try {
@@ -246,11 +291,14 @@ class OpenMicBleClient(
                 // Report the link first: the phone is connected whether or not
                 // the subscriptions below succeed.
                 listener.onBleConnected()
-                // FFF1's JSON already carries the Wi-Fi IP, so only it needs
-                // notifications; FFF2 is read once instead of subscribed.
+                // Android allows one GATT operation at a time: a second request
+                // issued while one is in flight is simply dropped. Subscribing and
+                // then reading straight away was doing exactly that, so the
+                // subscription descriptor write could be lost and the device never
+                // started notifying. The reads now wait for the descriptor write
+                // to finish, in onDescriptorWrite below.
+                descriptorRetried = false
                 setNotification(statusCharacteristic, true)
-                statusCharacteristic?.let { gatt.readCharacteristic(it) }
-                wifiIpCharacteristic?.let { gatt.readCharacteristic(it) }
             } catch (error: Exception) {
                 fail("读取蓝牙服务失败", error)
             }
@@ -441,18 +489,26 @@ class OpenMicBleClient(
         val characteristic = characteristic ?: return
         runCatching { gatt.setCharacteristicNotification(characteristic, enabled) }
             .onFailure { fail("订阅通知失败", it) }
-        characteristic.descriptors
+        val descriptor = characteristic.descriptors
             .firstOrNull { it.uuid == CLIENT_CHARACTERISTIC_CONFIGURATION }
-            ?.let { descriptor ->
-                descriptor.value = if (enabled) {
-                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                } else {
-                    BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
-                }
-                runCatching { gatt.writeDescriptor(descriptor) }
-                    .onFailure { fail("写入通知配置失败", it) }
-                Log.d(TAG, "subscribe ${characteristic.uuid} = $enabled")
-            }
+        if (descriptor == null) {
+            // Without this descriptor the device has no way to know it should
+            // notify, so say so rather than looking connected but dead.
+            listener.onBleNotice("设备缺少通知配置，无法接收状态")
+            return
+        }
+        descriptor.value = if (enabled) {
+            BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        } else {
+            BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+        }
+        // The return value matters: false means the request was never queued,
+        // usually because another GATT operation was still running.
+        val queued = runCatching { gatt.writeDescriptor(descriptor) }.getOrDefault(false)
+        Log.d(TAG, "subscribe ${characteristic.uuid} = $enabled queued=$queued")
+        if (!queued) {
+            listener.onBleNotice("无法订阅状态通知：请在手机设置里关闭再打开蓝牙，然后重新连接")
+        }
     }
 
     private fun handleCharacteristic(characteristic: BluetoothGattCharacteristic, value: ByteArray?) {

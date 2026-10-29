@@ -184,6 +184,12 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
+            override fun onBleNotice(message: String) {
+                // Shown without touching bleState: the link is still up, and
+                // marking it disconnected would stop the app from using it.
+                _state.update { it.copy(error = message, notice = null) }
+            }
+
             override fun onBleCommandResult(command: String, success: Boolean, reason: String?) {
                 // The clock sync travels over the command channel to work around
                 // Android caching the GATT table, but it is not something the
