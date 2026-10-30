@@ -115,7 +115,8 @@ fun AudioAppScreen(viewModel: AudioAppViewModel) {
         onTogglePlayback = viewModel::togglePlayback,
         onSeek = viewModel::seekPlayback,
         onSendWifiCredentials = viewModel::sendWifiCredentials,
-        onRequestAccessPoint = viewModel::requestAccessPoint,
+        onConnectWifi = { viewModel.setWifiEnabled(true) },
+        onDisconnectWifi = { viewModel.setWifiEnabled(false) },
         onDeleteCached = viewModel::deleteCached,
         onDismissFeedback = viewModel::clearFeedback,
     )
@@ -138,7 +139,8 @@ private fun AudioAppContent(
     onTogglePlayback: (Recording) -> Unit,
     onSeek: (Recording, Float) -> Unit,
     onSendWifiCredentials: (String, String) -> Unit,
-    onRequestAccessPoint: () -> Unit,
+    onConnectWifi: () -> Unit,
+    onDisconnectWifi: () -> Unit,
     onDeleteCached: (Recording) -> Unit,
     onDismissFeedback: () -> Unit,
 ) {
@@ -192,7 +194,8 @@ private fun AudioAppContent(
                     onStopBle = onStopBle,
                     onStartRecording = onStartRecording,
                     onStopRecording = onStopRecording,
-                    onRequestAccessPoint = onRequestAccessPoint,
+                    onConnectWifi = onConnectWifi,
+                    onDisconnectWifi = onDisconnectWifi,
                     onOpenWifiDialog = { wifiDialogOpen = true },
                 )
             }
@@ -490,7 +493,8 @@ private fun ConnectionCard(
 @Composable
 private fun BleStandbyCard(
     state: AudioUiState,
-    onRequestAccessPoint: () -> Unit,
+    onConnectWifi: () -> Unit,
+    onDisconnectWifi: () -> Unit,
     onOpenWifiDialog: () -> Unit,
     onStartBle: () -> Unit,
     onStopBle: () -> Unit,
@@ -591,6 +595,11 @@ private fun BleStandbyCard(
                     )
 
                     val busy = state.pendingCommand != null
+                    val recording = status.recording
+                    // Both "on" and "connecting" count as on: the radio is up
+                    // and the user's next move there is to turn it off.
+                    val wifiOn = status.wifiState == WifiState.ON ||
+                        status.wifiState == WifiState.CONNECTING
                     Button(
                         onClick = if (status.recording) onStopRecording else onStartRecording,
                         modifier = Modifier.fillMaxWidth(),
@@ -642,15 +651,23 @@ private fun BleStandbyCard(
                         ) {
                             Text("设置 WiFi")
                         }
+                        /* The radio state is the device's to report, so the
+                         * button follows what it last said rather than what was
+                         * asked for: a press starts a request, and the label
+                         * flips only once the recorder agrees. */
                         OutlinedButton(
-                            onClick = onRequestAccessPoint,
+                            onClick = {
+                                if (wifiOn) onDisconnectWifi() else onConnectWifi()
+                            },
                             modifier = Modifier.weight(1f),
-                            enabled = !busy,
+                            enabled = !busy && !recording,
                         ) {
                             Text(
                                 when {
-                                    busy && state.pendingCommand == "AP_ON" -> "正在开启热点…"
-                                    else -> "开启热点"
+                                    busy && state.pendingCommand == "WIFI_ON" -> "正在连接…"
+                                    busy && state.pendingCommand == "WIFI_OFF" -> "正在断开…"
+                                    wifiOn -> "断开 WiFi"
+                                    else -> "连接 WiFi"
                                 },
                             )
                         }
@@ -1104,7 +1121,8 @@ private fun AudioAppPreview() {
             onTogglePlayback = {},
             onSeek = { _, _ -> },
             onSendWifiCredentials = { _, _ -> },
-            onRequestAccessPoint = {},
+            onConnectWifi = {},
+            onDisconnectWifi = {},
             onDeleteCached = {},
             onDismissFeedback = {},
         )

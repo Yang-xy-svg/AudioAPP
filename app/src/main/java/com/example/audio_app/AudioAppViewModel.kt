@@ -332,18 +332,38 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
         bleClient.sendWifiCredentials(ssid, password)
     }
 
-    /** Ask the device to bring up its configuration access point.
+    /** Turn the recorder's radio on or off over BLE.
      *
-     *  Needed because the firmware starts that hotspot by itself only when
-     *  joining a network fails, and a device whose radio is off never fails. */
-    fun requestAccessPoint() {
+     *  The radio is off by default, so this is the only way to bring it up on a
+     *  device that has nowhere to join yet. Nothing is assumed here about the
+     *  outcome: the label and the address come from the status the device
+     *  reports back, never from the request that was sent. */
+    fun setWifiEnabled(enabled: Boolean) {
         if (_state.value.bleState != BleLinkState.CONNECTED) {
             _state.update { it.copy(error = "请先连接录音卡的蓝牙", notice = null) }
             return
         }
+        // Recording closes the radio by design; asking for it back now would be
+        // undone by the recorder's own rule the moment it starts.
+        if (enabled && _state.value.bleStatus?.recording == true) {
+            _state.update {
+                it.copy(error = null, notice = "录音期间 WiFi 已关闭，请先停止录音再打开。")
+            }
+            return
+        }
         if (_state.value.pendingCommand != null) return
-        _state.update { it.copy(pendingCommand = "AP_ON", error = null, notice = null) }
-        bleClient.requestAccessPointOn()
+        _state.update {
+            it.copy(
+                pendingCommand = if (enabled) "WIFI_ON" else "WIFI_OFF",
+                error = null,
+                notice = if (enabled) {
+                    "已通过蓝牙请求打开 WiFi，等待录音卡上线…"
+                } else {
+                    "已通过蓝牙请求关闭 WiFi…"
+                },
+            )
+        }
+        if (enabled) bleClient.requestWifiOn() else bleClient.requestWifiOff()
     }
 
     fun stopRecording() {
