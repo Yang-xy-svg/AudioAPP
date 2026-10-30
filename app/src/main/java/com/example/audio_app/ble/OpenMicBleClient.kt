@@ -177,7 +177,7 @@ class OpenMicBleClient(
     private val scanTimeout = Runnable {
         if (isScanning) {
             stopScan()
-            listener.onBleError("没有找到 OpenMic 录音卡：请确认录音卡已开机、没有进入自动关机，并且手机蓝牙已打开")
+            listener.onBleError("没有找到录音豆：请确认录音豆已开机、没有进入自动关机，并且手机蓝牙已打开")
         }
     }
 
@@ -275,7 +275,7 @@ class OpenMicBleClient(
                 }
                 val found = gatt.getService(SERVICE_UUID)
                 if (found == null) {
-                    listener.onBleError("设备不是 OpenMic 录音卡")
+                    listener.onBleError("设备不是录音豆")
                     gatt.disconnect()
                     return
                 }

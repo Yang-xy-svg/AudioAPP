@@ -150,7 +150,7 @@ private fun AudioAppContent(
             TopAppBar(
                 title = {
                     Column {
-                        Text("OpenMic 录音库", fontWeight = FontWeight.SemiBold)
+                        Text("录音豆", fontWeight = FontWeight.SemiBold)
                         Text(
                             text = if (state.connectedAddress == null) "手机端播放器" else "已连接",
                             style = MaterialTheme.typography.labelMedium,

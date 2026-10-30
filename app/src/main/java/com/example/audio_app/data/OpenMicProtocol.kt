@@ -55,7 +55,7 @@ object OpenMicProtocol {
             !html.contains("Recordings", ignoreCase = true) &&
             !html.contains("No recordings yet", ignoreCase = true)
         ) {
-            throw IllegalStateException("该地址不是 OpenMic 录音卡文件页面")
+            throw IllegalStateException("该地址不是录音豆的文件页面")
         }
 
         val rows = tableRowPattern.findAll(html).mapNotNull { match ->
