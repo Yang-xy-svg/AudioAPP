@@ -188,7 +188,11 @@ class OpenMicBleClient(
             val advertisedName = record?.deviceName
                 ?: runCatching { result.device.name }.getOrNull()
             val serviceUuids = record?.serviceUuids?.map { it.uuid }
+            // The firmware advertises 录音豆-<suffix> now. OpenMic is kept so a
+            // recorder that has not been reflashed is still found, and the
+            // service UUID is checked first because a name can be anything.
             val isOpenMic = serviceUuids?.contains(SERVICE_UUID) == true ||
+                advertisedName?.startsWith("录音豆") == true ||
                 advertisedName?.startsWith("OpenMic", ignoreCase = true) == true
             if (!isOpenMic) return
             stopScan()
