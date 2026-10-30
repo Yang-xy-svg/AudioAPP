@@ -73,6 +73,10 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
     private val pendingDiscoveryCandidates = ArrayDeque<String>()
     private val probedDiscoveryCandidates = mutableSetOf<String>()
     private var bleDevice: String? = null
+    /* Set when credentials were handed over. The recorder restarts on that
+     * change, so the radio has to be asked for again once it comes back;
+     * without this the user saves a network and then sees an idle recorder. */
+    private var wifiEnableAfterReconnect = false
     private val bleHardwareSupported =
         application.getSystemService(BluetoothManager::class.java)?.adapter != null
     private lateinit var bleClient: OpenMicBleClient
@@ -168,6 +172,12 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
 
             override fun onBleStatus(status: OpenMicBleStatus) {
                 _state.update { it.copy(bleStatus = status) }
+                if (wifiEnableAfterReconnect && !status.recording &&
+                    status.wifiState == WifiState.OFF
+                ) {
+                    wifiEnableAfterReconnect = false
+                    setWifiEnabled(true)
+                }
                 if (autoQueryOnWifi && !status.wifiIp.isNullOrBlank()) {
                     autoQueryOnWifi = false
                     connect("http://${status.wifiIp}")
@@ -329,6 +339,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             return
         }
         _state.update { it.copy(pendingCommand = "WIFI_SET", error = null, notice = null) }
+        wifiEnableAfterReconnect = true
         bleClient.sendWifiCredentials(ssid, password)
     }
 
