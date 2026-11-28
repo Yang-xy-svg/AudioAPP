@@ -15,11 +15,27 @@ data class Recording(
 data class DownloadState(
     val received: Long = 0,
     val total: Long = -1,
+    val bytesPerSecond: Long = 0,
 )
 
 object OpenMicProtocol {
+    internal val oldestRecordingFirst: Comparator<String> = compareBy(
+        { it.substringBefore('-').substringBefore('_').toIntOrNull() ?: Int.MAX_VALUE },
+        { it },
+    )
+
+    fun validateCompleteWav(header: ByteArray, received: Long) {
+        if (header.size < 12 || received < 44 ||
+            String(header, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+            String(header, 8, 4, Charsets.US_ASCII) != "WAVE") {
+            throw java.io.IOException("设备返回的不是有效 WAV 录音")
+        }
+        val declared = java.nio.ByteBuffer.wrap(header, 4, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xffffffffL
+        if (declared + 8 != received) throw java.io.IOException("录音文件接收不完整，请重试")
+    }
+
     private val fileNamePattern = Regex(
-        pattern = """^\d+-[A-Za-z0-9._-]*\.wav$""",
+        pattern = """^\d+[-_][A-Za-z0-9._-]*\.wav$""",
         option = RegexOption.IGNORE_CASE,
     )
 
@@ -87,7 +103,7 @@ object OpenMicProtocol {
 
     fun displayName(name: String): String {
         val stem = name.substringBeforeLast('.')
-        val parts = stem.split('-', limit = 2)
+        val parts = stem.split('-', '_', limit = 2)
         val sequence = parts.firstOrNull()?.toIntOrNull()
         val timestamp = parts.getOrNull(1).orEmpty()
         val formattedTime = runCatching {
@@ -106,7 +122,7 @@ object OpenMicProtocol {
     }
 
     fun sequenceLabel(name: String): String? {
-        return name.substringBefore('-').toIntOrNull()?.let { "#%04d".format(it) }
+        return name.substringBefore('-').substringBefore('_').toIntOrNull()?.let { "#%04d".format(it) }
     }
 
     private fun decodeName(value: String): String {

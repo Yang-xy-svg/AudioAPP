@@ -2,8 +2,11 @@ package com.example.audio_app
 
 import android.app.Application
 import android.bluetooth.BluetoothManager
+import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.audio_app.data.DownloadProgress
 import com.example.audio_app.data.DownloadState
 import com.example.audio_app.data.OpenMicProtocol
 import com.example.audio_app.data.OpenMicRepository
@@ -12,6 +15,10 @@ import com.example.audio_app.ble.OpenMicBleClient
 import com.example.audio_app.ble.OpenMicBleListener
 import com.example.audio_app.ble.OpenMicBleStatus
 import com.example.audio_app.ble.WifiState
+import com.example.audio_app.ble.BleDownloadQueue
+import com.example.audio_app.ble.BleRemoteFile
+import com.example.audio_app.ble.RecorderBusyException
+import com.example.audio_app.data.formatByteCount
 import com.example.audio_app.discovery.DeviceDiscovery
 import com.example.audio_app.playback.AudioPlaybackController
 import kotlinx.coroutines.CancellationException
@@ -26,8 +33,15 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.Locale
 
 data class AudioUiState(
+    val useAccessPoint: Boolean = true,
+    val wifiTransfer: Boolean = false,
+    val downloadsPaused: Boolean = false,
+    val bleSyncMessage: String = "连接蓝牙后，空闲时自动同步录音到手机",
+    val bleFilesLoaded: Boolean = false,
+    val priorityBleName: String? = null,
     val address: String = "",
     val connectedAddress: String? = null,
     val recordings: List<Recording> = emptyList(),
@@ -48,10 +62,34 @@ data class AudioUiState(
     val bleState: BleLinkState = BleLinkState.IDLE,
     val bleDeviceName: String? = null,
     val bleStatus: OpenMicBleStatus? = null,
+    val recordingStartedAtMs: Long? = null,
     /** Command sent to the device and not yet confirmed by a write
      *  acknowledgement; the buttons are disabled while this is set. */
     val pendingCommand: String? = null,
 )
+
+internal object RecordingTimer {
+    fun updateStart(
+        previousStartMs: Long?,
+        recording: Boolean,
+        reportedSeconds: Int,
+        nowMs: Long,
+    ): Long? {
+        if (!recording) return null
+        val reportedStartMs = nowMs - reportedSeconds.coerceAtLeast(0) * 1_000L
+        // The device reports whole seconds for one segment. Preserve the session
+        // estimate when a delayed sample or segment rollover reports fewer seconds.
+        return minOf(previousStartMs ?: reportedStartMs, reportedStartMs)
+    }
+
+    fun elapsedMs(startMs: Long?, nowMs: Long): Long =
+        startMs?.let { (nowMs - it).coerceAtLeast(0) } ?: 0
+
+    fun format(elapsedMs: Long): String {
+        val seconds = elapsedMs / 1_000
+        return String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+}
 
 enum class BleLinkState {
     IDLE,
@@ -69,14 +107,18 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
     private var discoveryProbeInProgress = false
     private var discoveryJob: Job? = null
     private var autoQueryOnWifi = false
+    private var apWaitJob: Job? = null
+    private var bleSyncJob: Job? = null
+    private var bleRescanJob: Job? = null
+    private var wifiQueryJob: Job? = null
+    @Volatile private var wifiDrainJob: Job? = null
+    private var bleRecorderAddress: String? = null
+    private val manualBleRequests = mutableSetOf<String>()
+    private var playAfterBle: String? = null
     private var bleEnabled = false
     private val pendingDiscoveryCandidates = ArrayDeque<String>()
     private val probedDiscoveryCandidates = mutableSetOf<String>()
     private var bleDevice: String? = null
-    /* Set when credentials were handed over. The recorder restarts on that
-     * change, so the radio has to be asked for again once it comes back;
-     * without this the user saves a network and then sees an idle recorder. */
-    private var wifiEnableAfterReconnect = false
     private val bleHardwareSupported =
         application.getSystemService(BluetoothManager::class.java)?.adapter != null
     private lateinit var bleClient: OpenMicBleClient
@@ -119,6 +161,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             context = application,
             listener = object : OpenMicBleListener {
             override fun onBleScanResult(name: String?, address: String) {
+                if (!bleEnabled) return
                 bleDevice = name ?: address
                 _state.update {
                     it.copy(
@@ -132,6 +175,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             }
 
             override fun onBleConnected() {
+                if (!bleEnabled) return
                 _state.update {
                     it.copy(
                         bleState = BleLinkState.CONNECTED,
@@ -143,13 +187,27 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 // are built from it, and the device has no other reliable time
                 // source when it is away from WiFi.
                 bleClient.sendTime()
+                bleClient.deviceAddress?.let { address ->
+                    if (address != bleRecorderAddress) {
+                        clearBleDownloadRequests()
+                        bleRecorderAddress = address
+                    }
+                    repository.selectBleDevice(address)
+                }
+                _state.update { it.copy(bleFilesLoaded = false, recordings = repository.cachedRecordings(), cachedNames = repository.cachedRecordings().mapTo(mutableSetOf()) { file -> file.name }) }
+                startBleSync()
             }
 
             override fun onBleDisconnected() {
+                if (!bleEnabled) return
+                bleSyncJob?.cancel()
+                bleRescanJob?.cancel()
                 _state.update {
                     it.copy(
                         bleState = BleLinkState.DISCONNECTED,
                         bleStatus = null,
+                        recordingStartedAtMs = null,
+                        bleSyncMessage = "蓝牙已断开，重连后继续同步",
                         // A command whose write was still in flight will never be
                         // acknowledged now, and every command button is disabled
                         // while one is pending. Clearing it here is what stops the
@@ -160,27 +218,36 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 if (bleEnabled) {
-                    viewModelScope.launch {
+                    bleRescanJob = viewModelScope.launch {
                         delay(BLE_RESCAN_DELAY_MS)
-                        if (bleEnabled && _state.value.bleState != BleLinkState.CONNECTED) {
-                            bleClient.startScan()
+                        if (bleEnabled && _state.value.bleState == BleLinkState.DISCONNECTED) {
                             _state.update { it.copy(bleState = BleLinkState.SCANNING) }
+                            bleClient.startScan()
                         }
                     }
                 }
             }
 
             override fun onBleStatus(status: OpenMicBleStatus) {
-                _state.update { it.copy(bleStatus = status) }
-                if (wifiEnableAfterReconnect && !status.recording &&
-                    status.wifiState == WifiState.OFF
-                ) {
-                    wifiEnableAfterReconnect = false
-                    setWifiEnabled(true)
+                if (!bleEnabled || _state.value.bleState != BleLinkState.CONNECTED) return
+                val wasIdle = _state.value.bleStatus?.let {
+                    it.sdMounted == true && !it.recording && it.recordSeg == 0
+                } == true
+                if (!wasIdle && status.sdMounted == true && !status.recording && status.recordSeg == 0) {
+                    bleRefreshRequested = true
                 }
-                if (autoQueryOnWifi && !status.wifiIp.isNullOrBlank()) {
+                val now = SystemClock.elapsedRealtime()
+                _state.update {
+                    it.copy(
+                        bleStatus = status,
+                        recordingStartedAtMs = RecordingTimer.updateStart(
+                            it.recordingStartedAtMs, status.recording, status.recordSeconds, now,
+                        ),
+                    )
+                }
+                if (autoQueryOnWifi && status.apRunning == _state.value.useAccessPoint && !status.wifiIp.isNullOrBlank() && !status.recording && status.recordSeg == 0) {
                     autoQueryOnWifi = false
-                    connect("http://${status.wifiIp}")
+                    if (status.apRunning) waitForApNetwork() else connect("http://${status.wifiIp}")
                 }
             }
 
@@ -188,6 +255,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 _state.update {
                     it.copy(
                         bleState = BleLinkState.DISCONNECTED,
+                        recordingStartedAtMs = null,
                         error = message,
                         notice = null,
                     )
@@ -206,6 +274,10 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 // user asked for: reporting it would put "waiting for the
                 // recorder to confirm" on screen every time the app connects.
                 if (command.startsWith("TIME:")) return
+                if (command == "POWER_OFF" && success) {
+                    if (_state.value.pendingCommand == command) finishPowerOff()
+                    return
+                }
                 // Deliberately not routed through onBleError: a refused command
                 // does not mean the link dropped, and marking it disconnected
                 // here would tear down a working connection.
@@ -214,7 +286,11 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                         it.copy(
                             pendingCommand = null,
                             error = null,
-                            notice = "指令已发送，等待录音卡确认…",
+                            notice = if (command.startsWith("WIFI_SET:")) {
+                                "WiFi 设置已发送；需要联网时请点击“连接 WiFi”。"
+                            } else {
+                                "指令已发送，等待录音卡确认…"
+                            },
                         )
                     } else {
                         it.copy(
@@ -227,9 +303,54 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             }
             },
         )
-        if (initialAddress.isNotBlank()) {
-            connect(initialAddress)
+    }
+
+    fun toggleDownloadPause() {
+        _state.update { it.copy(downloadsPaused = !it.downloadsPaused) }
+        bleRefreshRequested = true
+    }
+
+    fun selectTransfer(wifi: Boolean) {
+        if (_state.value.wifiTransfer == wifi) return
+        _state.update { it.copy(wifiTransfer = wifi, error = null, notice = if (wifi)
+            "蓝牙文件同步已暂停，请连接 WiFi 后下载；蓝牙仍可控制录音" else "正在切回蓝牙自动同步") }
+        autoQueryOnWifi = false
+        apWaitJob?.cancel()
+        clearBleDownloadRequests()
+        if (!wifi) {
+            val pendingDownloads = downloadJobs.values.toList()
+            pendingDownloads.forEach { it.cancel() }
+            wifiDrainJob?.cancel()
+            wifiDrainJob = viewModelScope.launch { pendingDownloads.forEach { it.join() } }
+            bleRefreshRequested = true
+            if (_state.value.bleState == BleLinkState.CONNECTED && bleSyncJob?.isActive != true) startBleSync()
         }
+    }
+
+    private fun clearBleDownloadRequests() {
+        manualBleRequests.clear()
+        playAfterBle = null
+        _state.update { it.copy(priorityBleName = null) }
+    }
+
+    fun prioritizeBleDownload(recording: Recording) {
+        val current = _state.value
+        if (current.wifiTransfer || current.bleState != BleLinkState.CONNECTED || !current.bleFilesLoaded ||
+            recording.name in current.cachedNames || current.recordings.none { it.name == recording.name }) return
+        manualBleRequests.add(recording.name)
+        _state.update { it.copy(priorityBleName = recording.name, error = null, notice = null) }
+        if (bleSyncJob?.isActive != true) startBleSync()
+    }
+
+    fun downloadAllWifi() {
+        if (!_state.value.wifiTransfer || _state.value.connectedAddress == null) {
+            _state.update { it.copy(error = "请先连接 WiFi 并刷新文件列表") }
+            return
+        }
+        _state.value.recordings
+            .filterNot { repository.isCached(it.name) }
+            .sortedWith(compareBy(OpenMicProtocol.oldestRecordingFirst) { it.name })
+            .forEach { downloadFile(it, false) }
     }
 
     fun updateAddress(value: String) {
@@ -242,6 +363,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 _state.update { it.copy(error = error.message ?: "地址格式不正确") }
                 return
             }
+        selectTransfer(true)
         preferences.edit().putString(KEY_ADDRESS, baseUrl).apply()
         _state.update {
             it.copy(
@@ -251,7 +373,8 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 notice = null,
             )
         }
-        viewModelScope.launch {
+        wifiQueryJob?.cancel()
+        wifiQueryJob = viewModelScope.launch {
             loadRecordings(baseUrl)
         }
     }
@@ -259,26 +382,38 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
     fun querySdCard() {
         // Recording turns WiFi off on the device, so an HTTP attempt now would
         // only sit there until the connect timeout expires. Say so instead.
-        if (_state.value.bleStatus?.recording == true) {
+        if (_state.value.bleStatus?.recording == true || (_state.value.bleStatus?.recordSeg ?: 0) != 0) {
             _state.update {
                 it.copy(
                     error = null,
-                    notice = "录音卡正在录音，录音期间 WiFi 已关闭。请先停止录音，再查询 SD 卡。",
+                    notice = "正在录音或保存录音文件，请等待停止并保存完成后查询。",
                 )
             }
             return
         }
+        if (!_state.value.wifiTransfer && _state.value.bleState == BleLinkState.CONNECTED && bleClient.supportsFileTransfer) {
+            if (bleSyncJob?.isActive != true) startBleSync()
+            bleRefreshRequested = true
+            _state.update { it.copy(notice = "正在通过蓝牙刷新并同步录音", error = null) }
+            return
+        }
         if (_state.value.bleState == BleLinkState.CONNECTED) {
-            val ip = _state.value.bleStatus?.wifiIp
-            if (!ip.isNullOrBlank()) {
-                connect("http://$ip")
+            if (!_state.value.useAccessPoint) {
+                val status = _state.value.bleStatus
+                if (status?.apRunning == false && !status.wifiIp.isNullOrBlank()) connect("http://${status.wifiIp}")
+                else setWifiEnabled(true)
+                return
+            }
+            if (_state.value.bleStatus?.apRunning == true) {
+                autoQueryOnWifi = false
+                waitForApNetwork()
                 return
             }
             autoQueryOnWifi = true
             // Distinguish "radio off" from "radio up but no address yet": only
             // the first one needs a WIFI_ON. Asking again while the device is
             // already connecting would restart the association.
-            if (_state.value.bleStatus?.wifiState == WifiState.CONNECTING) {
+            if (_state.value.pendingCommand == "AP_ON") {
                 _state.update {
                     it.copy(
                         error = null,
@@ -287,11 +422,11 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 }
                 return
             }
-            bleClient.requestWifiOn()
+            bleClient.requestAccessPointOn()
             _state.update {
                 it.copy(
                     error = null,
-                    notice = "已通过蓝牙请求打开 Wi-Fi，等待录音卡上线后自动查询…",
+                    notice = "正在开启录音卡热点，请在手机 WiFi 设置中连接 OpenMic 热点…",
                 )
             }
             return
@@ -330,16 +465,20 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             _state.update { it.copy(error = "WiFi 名称不能为空", notice = null) }
             return
         }
-        if (ssid.length > 32) {
-            _state.update { it.copy(error = "WiFi 名称超过 32 个字符", notice = null) }
+        if (ssid.toByteArray(Charsets.UTF_8).size > 32) {
+            _state.update { it.copy(error = "WiFi 名称超过 32 字节（中文通常占 3 字节）", notice = null) }
             return
         }
-        if (password.length > 63) {
-            _state.update { it.copy(error = "WiFi 密码超过 63 个字符", notice = null) }
+        if (',' in ssid || '\u0000' in ssid || '\u0000' in password) {
+            _state.update { it.copy(error = "WiFi 名称不能含英文逗号，名称和密码不能含空字符", notice = null) }
             return
         }
+        if (password.toByteArray(Charsets.UTF_8).size > 63) {
+            _state.update { it.copy(error = "WiFi 密码超过 63 字节", notice = null) }
+            return
+        }
+        if (_state.value.pendingCommand != null) return
         _state.update { it.copy(pendingCommand = "WIFI_SET", error = null, notice = null) }
-        wifiEnableAfterReconnect = true
         bleClient.sendWifiCredentials(ssid, password)
     }
 
@@ -363,18 +502,56 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             return
         }
         if (_state.value.pendingCommand != null) return
+        val ap = _state.value.useAccessPoint
         _state.update {
             it.copy(
-                pendingCommand = if (enabled) "WIFI_ON" else "WIFI_OFF",
+                pendingCommand = if (ap) { if (enabled) "AP_ON" else "AP_OFF" } else { if (enabled) "WIFI_ON" else "WIFI_OFF" },
                 error = null,
                 notice = if (enabled) {
-                    "已通过蓝牙请求打开 WiFi，等待录音卡上线…"
+                    if (ap) "正在开启录音卡热点，请连接 OpenMic 热点…" else "正在连接路由器，获得地址后自动查询…"
                 } else {
-                    "已通过蓝牙请求关闭 WiFi…"
+                    "正在断开 WiFi…"
                 },
             )
         }
-        if (enabled) bleClient.requestWifiOn() else bleClient.requestWifiOff()
+        if (enabled) {
+            autoQueryOnWifi = true
+            if (ap) bleClient.requestAccessPointOn() else bleClient.requestWifiOn()
+        } else {
+            autoQueryOnWifi = false
+            apWaitJob?.cancel()
+            if (ap) bleClient.requestAccessPointOff() else bleClient.requestWifiOff()
+        }
+    }
+
+    private fun waitForApNetwork() {
+        if (apWaitJob?.isActive == true) return
+        apWaitJob = viewModelScope.launch {
+            _state.update { it.copy(notice = "请在手机 WiFi 设置中连接 OpenMic 热点，选择保持连接；连接后自动查询", error = null) }
+            repeat(60) {
+                val status = _state.value.bleStatus
+                if (status?.recording == true || status?.apRunning != true) return@launch
+                if (repository.isApNetworkConnected()) {
+                    connect("http://192.168.4.1")
+                    return@launch
+                }
+                delay(1000)
+            }
+            _state.update { it.copy(notice = "尚未连接录音卡热点。连接后请再点查询 SD 卡") }
+        }
+    }
+
+    fun selectNetworkMode(ap: Boolean) {
+        autoQueryOnWifi = false
+        apWaitJob?.cancel()
+        _state.update { it.copy(useAccessPoint = ap, connectedAddress = null, notice = "模式已选择，请点击连接按钮应用", error = null) }
+    }
+
+    fun powerOff() {
+        val state = _state.value
+        if (state.bleState != BleLinkState.CONNECTED || state.pendingCommand != null) return
+        _state.update { it.copy(pendingCommand = "POWER_OFF", error = null, notice = null) }
+        bleClient.requestPowerOff()
     }
 
     fun stopRecording() {
@@ -398,6 +575,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
+        bleRescanJob?.cancel()
         bleEnabled = true
         autoQueryOnWifi = false
         _state.update {
@@ -411,18 +589,58 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun stopBle() {
-        bleEnabled = false
-        autoQueryOnWifi = false
-        bleClient.disconnect()
+        closeBleSession()
         _state.update {
             it.copy(
                 bleState = BleLinkState.IDLE,
                 bleDeviceName = null,
                 bleStatus = null,
+                recordingStartedAtMs = null,
                 pendingCommand = null,
                 notice = "蓝牙待机连接已停止",
             )
         }
+    }
+
+    private fun finishPowerOff() {
+        closeBleSession()
+        wifiQueryJob?.cancel()
+        downloadJobs.values.toList().forEach { it.cancel() }
+        discovery.stop()
+        discoveryJob?.cancel()
+        discoveryProbeInProgress = false
+        pendingDiscoveryCandidates.clear()
+        val cached = repository.cachedRecordings()
+        _state.update {
+            it.copy(
+                bleState = BleLinkState.DISCONNECTED,
+                bleDeviceName = null,
+                bleStatus = null,
+                recordingStartedAtMs = null,
+                pendingCommand = null,
+                bleFilesLoaded = false,
+                bleSyncMessage = "录音豆离线，重新连接后继续同步",
+                connectedAddress = null,
+                isLoading = false,
+                isDiscovering = false,
+                usingCachedLibrary = true,
+                recordings = cached,
+                cachedNames = cached.mapTo(mutableSetOf()) { recording -> recording.name },
+                transfers = emptyMap(),
+                error = null,
+                notice = "录音豆正在关机",
+            )
+        }
+    }
+
+    private fun closeBleSession() {
+        bleEnabled = false
+        autoQueryOnWifi = false
+        bleRescanJob?.cancel()
+        bleSyncJob?.cancel()
+        apWaitJob?.cancel()
+        clearBleDownloadRequests()
+        bleClient.disconnect()
     }
 
     fun blePermissionDenied() {
@@ -509,6 +727,25 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
         playback.seekTo(fraction)
     }
 
+    fun recordingExportPath(recording: Recording): String? {
+        if (repository.isCached(recording.name)) return repository.fileFor(recording.name).absolutePath
+        _state.update { it.copy(error = "找不到手机中的录音，请先下载", notice = null) }
+        return null
+    }
+
+    fun exportRecording(sourcePath: String, target: Uri) {
+        viewModelScope.launch {
+            try {
+                repository.exportRecording(sourcePath, target)
+                _state.update { it.copy(notice = "WAV 文件已导出到所选位置", error = null) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(error = error.message ?: "无法导出录音", notice = null) }
+            }
+        }
+    }
+
     fun deleteCached(recording: Recording) {
         playback.pauseIfPlaying(recording.name)
         if (repository.deleteCached(recording.name)) {
@@ -516,7 +753,8 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             _state.update {
                 it.copy(
                     cachedNames = cached.mapTo(mutableSetOf()) { item -> item.name },
-                    recordings = if (it.connectedAddress == null) cached else it.recordings,
+                    recordings = if (it.connectedAddress != null ||
+                        (it.bleState == BleLinkState.CONNECTED && it.bleFilesLoaded)) it.recordings else cached,
                     error = null,
                     notice = "已删除本机保存的录音，录音卡上的原文件没有删除",
                 )
@@ -535,7 +773,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         discovery.stop()
         discoveryJob?.cancel()
-        bleClient.disconnect()
+        closeBleSession()
         playback.release()
         super.onCleared()
     }
@@ -597,6 +835,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                     repository.fetchRecordings(candidate)
                 }.getOrNull()
                 if (recordings != null && _state.value.isDiscovering) {
+                    selectTransfer(true)
                     discovery.stop()
                     val cachedNames = repository.cachedRecordings().mapTo(mutableSetOf()) { it.name }
                     preferences.edit().putString(KEY_ADDRESS, candidate).apply()
@@ -625,7 +864,19 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun downloadFile(recording: Recording, playWhenDone: Boolean) {
-        if (downloadJobs[recording.name]?.isActive == true) return
+        if (_state.value.wifiTransfer && (_state.value.bleStatus?.recording == true || (_state.value.bleStatus?.recordSeg ?: 0) != 0)) {
+            _state.update { it.copy(error = "请先停止录音并等待保存完成") }
+            return
+        }
+        if (!_state.value.wifiTransfer && _state.value.bleState == BleLinkState.CONNECTED && bleClient.supportsFileTransfer) {
+            manualBleRequests.add(recording.name)
+            if (playWhenDone) playAfterBle = recording.name
+            bleRefreshRequested = true
+            _state.update { it.copy(notice = "已加入蓝牙同步队列，录音停止后自动传输", error = null) }
+            if (bleSyncJob?.isActive != true) startBleSync()
+            return
+        }
+        if (downloadJobs.containsKey(recording.name)) return
         val baseUrl = _state.value.connectedAddress
         if (baseUrl == null) {
             _state.update {
@@ -641,19 +892,17 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 notice = "正在下载 ${OpenMicProtocol.displayName(recording.name)}",
             )
         }
-        var lastReported = 0L
+        val progress = DownloadProgress()
         downloadJobs[recording.name] = viewModelScope.launch {
             try {
-                repository.download(baseUrl, recording) { received, total ->
-                    if (received - lastReported >= PROGRESS_STEP_BYTES || received == total) {
-                        lastReported = received
-                        _state.update {
-                            it.copy(
-                                transfers = it.transfers + (
-                                    recording.name to DownloadState(received, total)
-                                    ),
-                            )
-                        }
+                repository.download(baseUrl, recording, isPaused = { _state.value.downloadsPaused }, canContinue = {
+                    _state.value.let {
+                        it.wifiTransfer && it.connectedAddress == baseUrl &&
+                            it.bleStatus?.recording != true && (it.bleStatus?.recordSeg ?: 0) == 0
+                    }
+                }) { received, total ->
+                    progress.sample(received, total, SystemClock.elapsedRealtime())?.let { sample ->
+                        _state.update { it.copy(transfers = it.transfers + (recording.name to sample)) }
                     }
                 }
                 val cachedNames = repository.cachedRecordings().mapTo(mutableSetOf()) { it.name }
@@ -684,6 +933,117 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    @Volatile private var bleRefreshRequested = false
+
+    private fun bleIdle(): Boolean = _state.value.let {
+        !it.wifiTransfer && wifiDrainJob?.isActive != true && it.bleState == BleLinkState.CONNECTED && it.bleStatus?.recording == false &&
+            it.bleStatus?.recordSeg == 0 && it.pendingCommand == null
+    }
+
+    private fun startBleSync() {
+        bleSyncJob?.cancel()
+        bleSyncJob = viewModelScope.launch {
+            delay(3200) // Allow discovery, clock sync and status subscription to complete.
+            if (!bleClient.supportsFileTransfer) {
+                _state.update { it.copy(bleSyncMessage = "当前固件不支持蓝牙文件同步，请更新固件；仍可使用 WiFi") }
+                return@launch
+            }
+            while (_state.value.bleState == BleLinkState.CONNECTED) {
+                if (_state.value.wifiTransfer) {
+                    delay(500)
+                    continue
+                }
+                if (!bleIdle()) {
+                    _state.update { it.copy(bleSyncMessage = "录音或保存中 · 空闲后自动继续同步") }
+                    delay(1000)
+                    continue
+                }
+                try {
+                    bleRefreshRequested = false
+                    _state.update { it.copy(bleSyncMessage = "正在通过蓝牙读取 SD 卡…") }
+                    val files = repository.fetchBleRecordings(bleClient, ::bleIdle)
+                    if (!bleIdle()) throw RecorderBusyException()
+                    val names = files.mapTo(mutableSetOf()) { it.name }
+                    manualBleRequests.retainAll(names)
+                    val queue = BleDownloadQueue(files)
+                    _state.update { it.copy(
+                        recordings = files.map { file -> Recording(file.name, formatByteCount(file.size)) },
+                        cachedNames = repository.cachedRecordings().mapTo(mutableSetOf()) { file -> file.name },
+                        usingCachedLibrary = false,
+                        bleFilesLoaded = true,
+                        priorityBleName = it.priorityBleName?.takeIf(names::contains),
+                    ) }
+                    fun nextFile() = if (_state.value.downloadsPaused) null else queue.next(_state.value.priorityBleName) {
+                        it.name in manualBleRequests || !repository.wasBleImported(it)
+                    }
+                    val first = nextFile()
+                    if (first != null) bleClient.withFastFileConnection {
+                        var file: BleRemoteFile? = first
+                        while (file != null) {
+                            if (!bleIdle()) throw RecorderBusyException()
+                            try {
+                                syncBleFile(file, queue)
+                            } catch (_: BleDownloadPreempted) {
+                                // Keep the partial file and immediately select the priority item.
+                            }
+                            file = nextFile()
+                        }
+                    }
+                    if (!_state.value.downloadsPaused) _state.update { it.copy(bleSyncMessage = "蓝牙同步完成 · 录音已保存到手机") }
+                    // Wake promptly after a recording or a manual refresh; idle polling
+                    // also picks up files written before this phone connected.
+                    var waited = 0
+                    while (waited < 30 && bleIdle() && !bleRefreshRequested && (manualBleRequests.isEmpty() || _state.value.downloadsPaused)) {
+                        delay(1000)
+                        waited++
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: RecorderBusyException) {
+                    _state.update { it.copy(bleSyncMessage = "录音优先 · 空闲后从上次位置继续") }
+                    delay(1000)
+                } catch (error: Throwable) {
+                    _state.update { it.copy(bleSyncMessage = "${error.message ?: "蓝牙同步失败"} · 稍后重试") }
+                    delay(10_000)
+                }
+            }
+        }
+    }
+
+    private suspend fun syncBleFile(file: BleRemoteFile, queue: BleDownloadQueue) {
+        _state.update { it.copy(bleSyncMessage = "蓝牙同步中 · ${OpenMicProtocol.displayName(file.name)}") }
+        val progress = DownloadProgress()
+        try {
+            repository.downloadBle(bleClient, file, canContinue = {
+                val idle = bleIdle()
+                if (_state.value.downloadsPaused) throw BleDownloadPreempted()
+                if (idle && queue.shouldYield(file.name, _state.value.priorityBleName)) throw BleDownloadPreempted()
+                idle
+            }) { received, total ->
+                progress.sample(received, total, SystemClock.elapsedRealtime())?.let { sample ->
+                    _state.update { it.copy(transfers = it.transfers + (file.name to sample)) }
+                }
+            }
+            manualBleRequests.remove(file.name)
+            _state.update {
+                it.copy(
+                    cachedNames = it.cachedNames + file.name,
+                    priorityBleName = it.priorityBleName?.takeUnless { name -> name == file.name },
+                )
+            }
+            if (playAfterBle == file.name) {
+                playAfterBle = null
+                playback.play(repository.fileFor(file.name), file.name)
+            }
+        } finally {
+            if (downloadJobs[file.name]?.isActive != true) {
+                _state.update { it.copy(transfers = it.transfers - file.name) }
+            }
+        }
+    }
+
+    private class BleDownloadPreempted : Exception()
+
     private fun readableNetworkError(error: Throwable): String {
         return when (error) {
             is UnknownHostException -> "找不到录音卡，请确认地址正确且手机与录音卡在同一 Wi-Fi"
@@ -698,7 +1058,6 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
     private companion object {
         const val PREFERENCES_NAME = "openmic"
         const val KEY_ADDRESS = "device_address"
-        const val PROGRESS_STEP_BYTES = 256L * 1024
         const val BLE_RESCAN_DELAY_MS = 2_000L
     }
 }

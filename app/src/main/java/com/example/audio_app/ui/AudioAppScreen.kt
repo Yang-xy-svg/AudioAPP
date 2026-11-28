@@ -45,6 +45,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Icon
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
+import com.example.audio_app.R
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,6 +105,12 @@ fun AudioAppScreen(viewModel: AudioAppViewModel) {
             viewModel.blePermissionDenied()
         }
     }
+    var exportSourcePath by rememberSaveable { mutableStateOf<String?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { target ->
+        val sourcePath = exportSourcePath
+        exportSourcePath = null
+        if (sourcePath != null && target != null) viewModel.exportRecording(sourcePath, target)
+    }
     AudioAppContent(
         state = state,
         onAddressChange = viewModel::updateAddress,
@@ -109,16 +122,28 @@ fun AudioAppScreen(viewModel: AudioAppViewModel) {
         },
         onStopBle = viewModel::stopBle,
         onStartRecording = viewModel::startRecording,
+        onPowerOff = viewModel::powerOff,
         onStopRecording = viewModel::stopRecording,
         onDownload = viewModel::download,
         onDownloadAndPlay = viewModel::downloadAndPlay,
+        onPrioritizeBleDownload = viewModel::prioritizeBleDownload,
         onTogglePlayback = viewModel::togglePlayback,
         onSeek = viewModel::seekPlayback,
         onSendWifiCredentials = viewModel::sendWifiCredentials,
         onConnectWifi = { viewModel.setWifiEnabled(true) },
         onDisconnectWifi = { viewModel.setWifiEnabled(false) },
         onDeleteCached = viewModel::deleteCached,
+        onExport = { recording ->
+            viewModel.recordingExportPath(recording)?.let { path ->
+                exportSourcePath = path
+                exportLauncher.launch(recording.name)
+            }
+        },
         onDismissFeedback = viewModel::clearFeedback,
+        onNetworkMode = viewModel::selectNetworkMode,
+        onTransferMode = viewModel::selectTransfer,
+        onDownloadAllWifi = viewModel::downloadAllWifi,
+        onToggleDownloadPause = viewModel::toggleDownloadPause,
     )
 }
 
@@ -133,6 +158,7 @@ private fun AudioAppContent(
     onStartBle: () -> Unit,
     onStopBle: () -> Unit,
     onStartRecording: () -> Unit,
+    onPowerOff: () -> Unit,
     onStopRecording: () -> Unit,
     onDownload: (Recording) -> Unit,
     onDownloadAndPlay: (Recording) -> Unit,
@@ -143,149 +169,128 @@ private fun AudioAppContent(
     onDisconnectWifi: () -> Unit,
     onDeleteCached: (Recording) -> Unit,
     onDismissFeedback: () -> Unit,
+    onNetworkMode: (Boolean) -> Unit = {},
+    onTransferMode: (Boolean) -> Unit = {},
+    onDownloadAllWifi: () -> Unit = {},
+    onToggleDownloadPause: () -> Unit = {},
+    onExport: (Recording) -> Unit = {},
+    onPrioritizeBleDownload: (Recording) -> Unit = {},
 ) {
+    val context = LocalContext.current
     var deleteTarget by remember { mutableStateOf<Recording?>(null) }
     var wifiDialogOpen by remember { mutableStateOf(false) }
 
+    var page by rememberSaveable { mutableStateOf(0) }
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    val pageLabels = listOf("录音", "文件", "连接")
+    val pageIcons = listOf(R.drawable.ic_record, R.drawable.ic_files, R.drawable.ic_connect)
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("录音豆", fontWeight = FontWeight.SemiBold)
-                        Text(
-                            text = if (state.connectedAddress == null) "手机端播放器" else "已连接",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Image(painterResource(R.drawable.bean_mark), null, Modifier.size(32.dp))
+                        Text("录音豆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     }
                 },
                 actions = {
-                    TextButton(
-                        onClick = onQuerySdCard,
-                        enabled = !state.isLoading && state.address.isNotBlank(),
-                    ) {
-                        Text("查询 SD 卡")
-                    }
+                    Text(if (state.bleState == BleLinkState.CONNECTED) "● 设备在线" else "○ 设备未连接", modifier = Modifier.padding(end = 20.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 },
+                colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
+        },
+        bottomBar = {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
+                pageLabels.forEachIndexed { index, label ->
+                    NavigationBarItem(selected = page == index, onClick = { page = index }, icon = { Icon(painterResource(pageIcons[index]), null, Modifier.size(24.dp)) }, label = { Text(label) })
+                }
+            }
         },
     ) { innerPadding ->
         LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxSize().padding(innerPadding),
+            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            item {
-                ConnectionCard(
-                    state = state,
-                    onAddressChange = onAddressChange,
-                    onConnect = onConnect,
-                    onDiscover = onDiscover,
-                )
-            }
-
-            item {
-                BleStandbyCard(
-                    state = state,
-                    onStartBle = onStartBle,
-                    onStopBle = onStopBle,
-                    onStartRecording = onStartRecording,
-                    onStopRecording = onStopRecording,
-                    onConnectWifi = onConnectWifi,
-                    onDisconnectWifi = onDisconnectWifi,
-                    onOpenWifiDialog = { wifiDialogOpen = true },
-                )
-            }
-
-            if (state.error != null) {
-                item {
-                    FeedbackBanner(
-                        text = state.error,
-                        isError = true,
-                        onDismiss = onDismissFeedback,
-                    )
+            when (page) {
+                0 -> item {
+                    RecorderHome(state, onPowerOff = onPowerOff, onRecord = { if (state.bleStatus?.recording == true) onStopRecording() else onStartRecording() }, onConnections = { page = 2 })
                 }
-            } else if (state.notice != null) {
-                item {
-                    FeedbackBanner(
-                        text = state.notice,
-                        isError = false,
-                        onDismiss = onDismissFeedback,
-                    )
-                }
-            }
-
-            if (state.connectedAddress == null && !state.isLoading) {
-                item { ConnectionHelpCard() }
-            }
-
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (state.usingCachedLibrary) "本机录音" else "SD 卡录音",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    if (state.isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp,
-                        )
-                    } else {
-                        Text(
-                            text = "${state.recordings.size} 条 WAV",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                1 -> {
+                    val canPrioritizeBle = !state.wifiTransfer && !state.usingCachedLibrary &&
+                        state.bleState == BleLinkState.CONNECTED && state.bleFilesLoaded
+                    item { BeanHeading("声音收藏夹", "录下的每一刻，都在这里。") }
+                    item {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text("传输方式", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                    TextButton(onClick = onToggleDownloadPause) {
+                                        Text(if (state.downloadsPaused) "继续下载" else "暂停下载")
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    androidx.compose.material3.FilterChip(selected = !state.wifiTransfer, onClick = { onTransferMode(false) }, label = { Text("蓝牙自动同步") })
+                                    androidx.compose.material3.FilterChip(selected = state.wifiTransfer, onClick = { onTransferMode(true) }, label = { Text("WiFi 高速传输") })
+                                }
+                                Text(if (state.wifiTransfer) "蓝牙文件同步已暂停，录音控制仍可使用。WiFi 接通后可下载单个文件或全部未保存录音。" else "空闲时自动同步，适合短录音。长录音可切换 WiFi 加快传输。", style = MaterialTheme.typography.bodySmall)
+                                if (state.wifiTransfer) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        androidx.compose.material3.FilterChip(selected = state.useAccessPoint, onClick = { onNetworkMode(true) }, label = { Text("AP 直连") }, enabled = state.transfers.isEmpty() && state.pendingCommand == null)
+                                        androidx.compose.material3.FilterChip(selected = !state.useAccessPoint, onClick = { onNetworkMode(false) }, label = { Text("共用局域网") }, enabled = state.transfers.isEmpty() && state.pendingCommand == null)
+                                    }
+                                    FilledTonalButton(onClick = onQuerySdCard, enabled = !state.isLoading && state.bleStatus?.recording != true, modifier = Modifier.fillMaxWidth()) { Text("连接 WiFi 并刷新列表") }
+                                    OutlinedButton(onClick = { page = 2 }, modifier = Modifier.fillMaxWidth()) { Text("打开连接页设置网络") }
+                                    OutlinedButton(onClick = { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)) }, modifier = Modifier.fillMaxWidth()) { Text("打开手机 WiFi 设置") }
+                                    Text(if (state.useAccessPoint) "连接 OpenMic 热点后，选择保持连接（无需互联网）。" else "手机和录音豆需连接同一路由器；账号密码可在连接页设置。", style = MaterialTheme.typography.bodySmall)
+                                    Button(onClick = onDownloadAllWifi, enabled = state.connectedAddress != null && !state.isLoading && state.bleStatus?.recording != true && state.recordings.any { it.name !in state.cachedNames }, modifier = Modifier.fillMaxWidth()) { Text("下载全部未保存录音") }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (state.usingCachedLibrary) "手机已保存 · ${state.recordings.size} 条" else "SD 卡录音 · ${state.recordings.size} 条", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.weight(1f))
+                            FilledTonalButton(onClick = onQuerySdCard, enabled = !state.isLoading && state.bleStatus?.recording != true) { Text(if (state.isLoading) "查询中…" else "刷新列表") }
+                        }
+                    }
+                    if (state.isLoading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    item { Text(if (state.downloadsPaused) "下载已暂停" else if (state.wifiTransfer) if (state.connectedAddress != null) "WiFi 高速传输 · ${state.connectedAddress}" else "WiFi 尚未连接 · 蓝牙文件同步已暂停" else state.bleSyncMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+                    if (state.recordings.isEmpty() && !state.isLoading) item { EmptyRecordingsCard(state.usingCachedLibrary, state.connectedAddress != null || state.bleFilesLoaded) }
+                    items(state.recordings, key = { it.name }) { recording ->
+                        RecordingCard(
+                            recording = recording,
+                            cached = state.cachedNames.contains(recording.name),
+                            transfer = state.transfers[recording.name],
+                            downloadsPaused = state.downloadsPaused,
+                            canPrioritizeBle = canPrioritizeBle,
+                            prioritized = state.priorityBleName == recording.name,
+                            playingName = state.playingName,
+                            isPlaying = state.isPlaying,
+                            playbackPositionMs = state.playbackPositionMs,
+                            playbackDurationMs = state.playbackDurationMs,
+                            onDownload = { onDownload(recording) },
+                            onDownloadAndPlay = { onDownloadAndPlay(recording) },
+                            onPrioritizeBleDownload = { onPrioritizeBleDownload(recording) },
+                            onTogglePlayback = { onTogglePlayback(recording) },
+                            onSeek = { onSeek(recording, it) },
+                            onDelete = { deleteTarget = recording },
+                            onExport = { onExport(recording) },
                         )
                     }
+                    item { Text("停止录音后自动通过蓝牙同步，可离线播放；删除手机副本不会影响 SD 卡。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+                2 -> {
+                    item { BeanConnections(state, onStartBle, onStopBle, onConnectWifi, onDisconnectWifi, onNetworkMode, { wifiDialogOpen = true }, { address -> onAddressChange(address); advanced = true }) }
+                    item { TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起手动连接" else "手动地址与设备发现") } }
+                    if (advanced) item { ConnectionCard(state, onAddressChange, onConnect, onDiscover) }
                 }
             }
-
-            if (state.recordings.isEmpty() && !state.isLoading) {
-                item {
-                    EmptyRecordingsCard(usingCachedLibrary = state.usingCachedLibrary)
-                }
-            }
-
-            items(
-                items = state.recordings,
-                key = { it.name },
-            ) { recording ->
-                RecordingCard(
-                    recording = recording,
-                    cached = state.cachedNames.contains(recording.name),
-                    transfer = state.transfers[recording.name],
-                    playingName = state.playingName,
-                    isPlaying = state.isPlaying,
-                    playbackPositionMs = state.playbackPositionMs,
-                    playbackDurationMs = state.playbackDurationMs,
-                    onDownload = { onDownload(recording) },
-                    onDownloadAndPlay = { onDownloadAndPlay(recording) },
-                    onTogglePlayback = { onTogglePlayback(recording) },
-                    onSeek = { fraction -> onSeek(recording, fraction) },
-                    onDelete = { deleteTarget = recording },
-                )
-            }
-
-            item {
-                Text(
-                    text = "录音保存在应用私有目录，卸载应用前请注意保留需要的文件。",
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            if (state.error != null) item { FeedbackBanner(state.error, true, onDismissFeedback) }
+            else if (state.notice != null) item { FeedbackBanner(state.notice, false, onDismissFeedback) }
+            item { Spacer(Modifier.height(8.dp)) }
         }
     }
 
@@ -343,7 +348,7 @@ private fun WifiSetupDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "通过蓝牙把网络名称和密码写给录音卡。密码留空表示开放网络。",
+                    text = "通过蓝牙保存网络名称和密码，不会重启录音卡。保存后点击“连接 WiFi”联网；如已连接，请先断开再连接。密码留空表示开放网络。",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
@@ -501,6 +506,7 @@ private fun BleStandbyCard(
     onStartRecording: () -> Unit,
     onStopRecording: () -> Unit,
 ) {
+    val context = LocalContext.current
     Card(
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f),
@@ -598,8 +604,7 @@ private fun BleStandbyCard(
                     val recording = status.recording
                     // Both "on" and "connecting" count as on: the radio is up
                     // and the user's next move there is to turn it off.
-                    val wifiOn = status.wifiState == WifiState.ON ||
-                        status.wifiState == WifiState.CONNECTING
+                    val wifiOn = status.apRunning
                     Button(
                         onClick = if (status.recording) onStopRecording else onStartRecording,
                         modifier = Modifier.fillMaxWidth(),
@@ -631,7 +636,7 @@ private fun BleStandbyCard(
                     }
                     if (status.recording) {
                         Text(
-                            text = "录音期间录音卡会关闭 WiFi，此时无法查询或下载文件。",
+                            text = "录音期间不能查询或下载文件，停止并保存完成后自动刷新。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -645,11 +650,11 @@ private fun BleStandbyCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
-                            onClick = onOpenWifiDialog,
+                            onClick = { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)) },
                             modifier = Modifier.weight(1f),
                             enabled = !busy,
                         ) {
-                            Text("设置 WiFi")
+                            Text("手机 WiFi 设置")
                         }
                         /* The radio state is the device's to report, so the
                          * button follows what it last said rather than what was
@@ -664,10 +669,10 @@ private fun BleStandbyCard(
                         ) {
                             Text(
                                 when {
-                                    busy && state.pendingCommand == "WIFI_ON" -> "正在连接…"
-                                    busy && state.pendingCommand == "WIFI_OFF" -> "正在断开…"
-                                    wifiOn -> "断开 WiFi"
-                                    else -> "连接 WiFi"
+                                    busy && state.pendingCommand == "AP_ON" -> "正在开启…"
+                                    busy && state.pendingCommand == "AP_OFF" -> "正在关闭…"
+                                    wifiOn -> "关闭热点"
+                                    else -> "开启直连热点"
                                 },
                             )
                         }
@@ -701,7 +706,7 @@ private fun BleStandbyCard(
 private fun bleStateText(state: AudioUiState): String {
     if (!state.bleSupported) return "当前手机不支持蓝牙"
     return when (state.bleState) {
-        BleLinkState.IDLE -> "待机时保持蓝牙连接，传输时切换 Wi-Fi"
+        BleLinkState.IDLE -> "空闲时通过蓝牙自动同步录音"
         BleLinkState.SCANNING -> "正在查找录音卡的蓝牙广播…"
         BleLinkState.CONNECTING -> "正在建立连接…"
         BleLinkState.CONNECTED -> "蓝牙已连接，录音状态实时可见"
@@ -840,18 +845,41 @@ private fun RecordingCard(
     recording: Recording,
     cached: Boolean,
     transfer: DownloadState?,
+    downloadsPaused: Boolean,
+    canPrioritizeBle: Boolean,
+    prioritized: Boolean,
     playingName: String?,
     isPlaying: Boolean,
     playbackPositionMs: Int,
     playbackDurationMs: Int,
     onDownload: () -> Unit,
     onDownloadAndPlay: () -> Unit,
+    onPrioritizeBleDownload: () -> Unit,
     onTogglePlayback: () -> Unit,
     onSeek: (Float) -> Unit,
     onDelete: () -> Unit,
+    onExport: () -> Unit,
 ) {
     val isCurrent = playingName == recording.name
     val isDownloading = transfer != null
+    val notePrefs = LocalContext.current.getSharedPreferences("recording_notes", android.content.Context.MODE_PRIVATE)
+    var note by remember(recording.name) { mutableStateOf(notePrefs.getString(recording.name, "").orEmpty()) }
+    var editingNote by remember(recording.name) { mutableStateOf(false) }
+    var draftNote by remember(recording.name) { mutableStateOf("") }
+    if (editingNote) AlertDialog(
+        onDismissRequest = { editingNote = false },
+        title = { Text("录音备注") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("备注保存在这台手机，清空后保存即可删除。", style = MaterialTheme.typography.bodySmall)
+            OutlinedTextField(value = draftNote, onValueChange = { draftNote = it.take(500) }, minLines = 3, label = { Text("写下这段录音的内容…") }, supportingText = { Text("${draftNote.length}/500") })
+        } },
+        confirmButton = { TextButton(onClick = {
+            note = draftNote.trim()
+            notePrefs.edit().putString(recording.name, note).apply()
+            editingNote = false
+        }) { Text("保存") } },
+        dismissButton = { TextButton(onClick = { editingNote = false }) { Text("取消") } },
+    )
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -905,6 +933,8 @@ private fun RecordingCard(
                 }
             }
 
+            if (note.isNotBlank()) Text(note, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = { draftNote = note; editingNote = true }) { Text(if (note.isBlank()) "＋ 添加备注" else "编辑备注") }
             if (transfer != null) {
                 val fraction = if (transfer.total > 0) {
                     (transfer.received.toFloat() / transfer.total).coerceIn(0f, 1f)
@@ -919,12 +949,15 @@ private fun RecordingCard(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+                val progressText = if (transfer.total > 0) {
+                    "${formatByteCount(transfer.received)} / ${formatByteCount(transfer.total)}"
+                } else {
+                    "已接收 ${formatByteCount(transfer.received)}"
+                }
+                val speedText = transfer.bytesPerSecond.takeIf { it > 0 }?.let { "${formatByteCount(it)}/s" }
+                    ?: "测速中"
                 Text(
-                    text = if (transfer.total > 0) {
-                        "${formatByteCount(transfer.received)} / ${formatByteCount(transfer.total)}"
-                    } else {
-                        "已接收 ${formatByteCount(transfer.received)}"
-                    },
+                    text = if (downloadsPaused) "$progressText · 已暂停" else "$progressText · $speedText",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -958,6 +991,9 @@ private fun RecordingCard(
                             },
                         )
                     }
+                    TextButton(onClick = onExport, enabled = !isDownloading) {
+                        Text("导出 WAV")
+                    }
                     TextButton(
                         onClick = onDelete,
                         enabled = !isDownloading,
@@ -970,13 +1006,19 @@ private fun RecordingCard(
                         modifier = Modifier.weight(1f),
                         enabled = !isDownloading,
                     ) {
-                        Text(if (isDownloading) "下载中…" else "下载并播放")
+                        Text(if (isDownloading && downloadsPaused) "下载已暂停" else if (isDownloading) "下载中…" else "下载并播放")
                     }
-                    TextButton(
-                        onClick = onDownload,
-                        enabled = !isDownloading,
-                    ) {
-                        Text("仅下载")
+                    if (canPrioritizeBle) {
+                        TextButton(
+                            onClick = onPrioritizeBleDownload,
+                            enabled = !isDownloading && !prioritized,
+                        ) {
+                            Text(if (prioritized) "已优先" else "优先下载")
+                        }
+                    } else {
+                        TextButton(onClick = onDownload, enabled = !isDownloading) {
+                            Text("仅下载")
+                        }
                     }
                 }
             }
@@ -1065,7 +1107,7 @@ private fun ConnectionHelpCard() {
 }
 
 @Composable
-private fun EmptyRecordingsCard(usingCachedLibrary: Boolean) {
+private fun EmptyRecordingsCard(usingCachedLibrary: Boolean, queried: Boolean = true) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -1078,11 +1120,11 @@ private fun EmptyRecordingsCard(usingCachedLibrary: Boolean) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                text = if (usingCachedLibrary) "还没有下载过录音" else "SD 卡上没有 WAV 录音",
+                text = if (usingCachedLibrary) "还没有下载过录音" else if (!queried) "你的声音，等你收藏" else "SD 卡上没有 WAV 录音",
                 fontWeight = FontWeight.Medium,
             )
             Text(
-                text = "在录音卡上开始录音，停止后点击“查询 SD 卡”。",
+                text = if (!queried) "到连接页连接豆子热点，再点“刷新列表”。" else "回到录音页开始记录，停止后刷新列表。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1115,6 +1157,7 @@ private fun AudioAppPreview() {
             onStartBle = {},
             onStopBle = {},
             onStartRecording = {},
+            onPowerOff = {},
             onStopRecording = {},
             onDownload = {},
             onDownloadAndPlay = {},
