@@ -19,10 +19,10 @@ data class DownloadState(
 )
 
 object OpenMicProtocol {
-    internal val oldestRecordingFirst: Comparator<String> = compareBy(
-        { it.substringBefore('-').substringBefore('_').toIntOrNull() ?: Int.MAX_VALUE },
+    internal val newestRecordingFirst: Comparator<String> = compareBy<String>(
+        { it.substringBefore('-').substringBefore('_').toIntOrNull() ?: Int.MIN_VALUE },
         { it },
-    )
+    ).reversed()
 
     fun validateCompleteWav(header: ByteArray, received: Long) {
         if (header.size < 12 || received < 44 ||

@@ -45,9 +45,26 @@ class OpenMicRepository(context: Context) {
         storagePreferences.edit().putString("device", key).apply()
     }
 
-    // Remember completed imports even after the user deletes a phone copy.
-    fun wasBleImported(file: BleRemoteFile): Boolean =
-        storagePreferences.getLong("${recordingsDir.name}/${file.name}", -1) == file.size
+    fun needsBleDownload(file: BleRemoteFile): Boolean {
+        val local = fileFor(file.name)
+        if (local.isFile && local.length() == file.size) return false
+        return storagePreferences.getLong("deleted/${recordingsDir.name}/${file.name}", -1) != file.size
+    }
+
+    // FFF5 also reports busy for brief SD mutex contention while the recorder is idle.
+    private suspend fun <T> readWhenIdle(canContinue: () -> Boolean, read: suspend () -> T): T {
+        repeat(3) {
+            if (!canContinue()) throw RecorderBusyException()
+            try {
+                return read()
+            } catch (busy: RecorderBusyException) {
+                if (!canContinue()) throw busy
+                kotlinx.coroutines.delay(150)
+            }
+        }
+        if (!canContinue()) throw RecorderBusyException()
+        return read()
+    }
 
     suspend fun fetchBleRecordings(client: OpenMicBleClient, canContinue: () -> Boolean = { true }): List<BleRemoteFile> {
         val files = mutableListOf<BleRemoteFile>()
@@ -55,7 +72,7 @@ class OpenMicRepository(context: Context) {
         var index = 0L
         while (true) {
             if (!canContinue()) throw RecorderBusyException()
-            when (val entry = client.selectFile(index, cursor)) {
+            when (val entry = readWhenIdle(canContinue) { client.selectFile(index, cursor) }) {
                 IndexedFileSelection.End -> break
                 IndexedFileSelection.Skip -> Unit
                 is IndexedFileSelection.File -> {
@@ -81,7 +98,7 @@ class OpenMicRepository(context: Context) {
             val directory = recordingsDir
             val destination = File(directory, recording.name)
             recording.directoryIndex?.let { index ->
-                val selected = client.selectFile(index, "")
+                val selected = readWhenIdle(canContinue) { client.selectFile(index, "") }
                 if (selected != IndexedFileSelection.File(recording)) {
                     throw IOException("SD 卡录音列表已变化，请重新同步")
                 }
@@ -91,7 +108,7 @@ class OpenMicRepository(context: Context) {
                 temporary,
                 recording.size,
                 canContinue,
-                readChunk = { offset -> client.readFileChunk(recording, offset) },
+                readChunk = { offset -> readWhenIdle(canContinue) { client.readFileChunk(recording, offset) } },
                 onProgress = onProgress,
             )
             ensureActive()
@@ -100,7 +117,7 @@ class OpenMicRepository(context: Context) {
             } catch (error: ErrnoException) {
                 throw IOException("无法保存蓝牙录音", error)
             }
-            storagePreferences.edit().putLong("${directory.name}/${recording.name}", recording.size).apply()
+            storagePreferences.edit().remove("deleted/${directory.name}/${recording.name}").apply()
             destination
         }
     }
@@ -197,7 +214,7 @@ class OpenMicRepository(context: Context) {
                 if (!temporary.renameTo(destination)) {
                     throw IOException("无法保存本地录音文件")
                 }
-                storagePreferences.edit().putLong("${destination.parentFile!!.name}/${recording.name}", destination.length()).apply()
+                storagePreferences.edit().remove("deleted/${destination.parentFile!!.name}/${recording.name}").apply()
                 File(destination.parentFile, "${recording.name}.${destination.length()}.blepart").delete()
                 destination
             } catch (error: Throwable) {
@@ -243,7 +260,11 @@ class OpenMicRepository(context: Context) {
 
     fun deleteCached(name: String): Boolean {
         val file = fileFor(name)
-        return !file.exists() || file.delete()
+        if (!file.exists()) return true
+        val size = file.length()
+        if (!file.delete()) return false
+        storagePreferences.edit().putLong("deleted/${recordingsDir.name}/$name", size).apply()
+        return true
     }
 
     private fun open(path: String, baseUrl: String): HttpURLConnection {

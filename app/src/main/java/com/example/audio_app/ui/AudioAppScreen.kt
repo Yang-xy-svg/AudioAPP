@@ -123,10 +123,10 @@ fun AudioAppScreen(viewModel: AudioAppViewModel) {
         onStopBle = viewModel::stopBle,
         onStartRecording = viewModel::startRecording,
         onPowerOff = viewModel::powerOff,
+        onVadDb = viewModel::setVadDb,
         onStopRecording = viewModel::stopRecording,
         onDownload = viewModel::download,
         onDownloadAndPlay = viewModel::downloadAndPlay,
-        onPrioritizeBleDownload = viewModel::prioritizeBleDownload,
         onTogglePlayback = viewModel::togglePlayback,
         onSeek = viewModel::seekPlayback,
         onSendWifiCredentials = viewModel::sendWifiCredentials,
@@ -159,6 +159,7 @@ private fun AudioAppContent(
     onStopBle: () -> Unit,
     onStartRecording: () -> Unit,
     onPowerOff: () -> Unit,
+    onVadDb: (Int) -> Unit,
     onStopRecording: () -> Unit,
     onDownload: (Recording) -> Unit,
     onDownloadAndPlay: (Recording) -> Unit,
@@ -174,7 +175,6 @@ private fun AudioAppContent(
     onDownloadAllWifi: () -> Unit = {},
     onToggleDownloadPause: () -> Unit = {},
     onExport: (Recording) -> Unit = {},
-    onPrioritizeBleDownload: (Recording) -> Unit = {},
 ) {
     val context = LocalContext.current
     var deleteTarget by remember { mutableStateOf<Recording?>(null) }
@@ -215,10 +215,10 @@ private fun AudioAppContent(
         ) {
             when (page) {
                 0 -> item {
-                    RecorderHome(state, onPowerOff = onPowerOff, onRecord = { if (state.bleStatus?.recording == true) onStopRecording() else onStartRecording() }, onConnections = { page = 2 })
+                    RecorderHome(state, onVadDb = onVadDb, onPowerOff = onPowerOff, onRecord = { if (state.bleStatus?.recording == true) onStopRecording() else onStartRecording() }, onConnections = { page = 2 })
                 }
                 1 -> {
-                    val canPrioritizeBle = !state.wifiTransfer && !state.usingCachedLibrary &&
+                    val bleFileList = !state.wifiTransfer && !state.usingCachedLibrary &&
                         state.bleState == BleLinkState.CONNECTED && state.bleFilesLoaded
                     item { BeanHeading("声音收藏夹", "录下的每一刻，都在这里。") }
                     item {
@@ -265,15 +265,13 @@ private fun AudioAppContent(
                             cached = state.cachedNames.contains(recording.name),
                             transfer = state.transfers[recording.name],
                             downloadsPaused = state.downloadsPaused,
-                            canPrioritizeBle = canPrioritizeBle,
-                            prioritized = state.priorityBleName == recording.name,
+                            bleFileList = bleFileList,
                             playingName = state.playingName,
                             isPlaying = state.isPlaying,
                             playbackPositionMs = state.playbackPositionMs,
                             playbackDurationMs = state.playbackDurationMs,
                             onDownload = { onDownload(recording) },
                             onDownloadAndPlay = { onDownloadAndPlay(recording) },
-                            onPrioritizeBleDownload = { onPrioritizeBleDownload(recording) },
                             onTogglePlayback = { onTogglePlayback(recording) },
                             onSeek = { onSeek(recording, it) },
                             onDelete = { deleteTarget = recording },
@@ -846,15 +844,13 @@ private fun RecordingCard(
     cached: Boolean,
     transfer: DownloadState?,
     downloadsPaused: Boolean,
-    canPrioritizeBle: Boolean,
-    prioritized: Boolean,
+    bleFileList: Boolean,
     playingName: String?,
     isPlaying: Boolean,
     playbackPositionMs: Int,
     playbackDurationMs: Int,
     onDownload: () -> Unit,
     onDownloadAndPlay: () -> Unit,
-    onPrioritizeBleDownload: () -> Unit,
     onTogglePlayback: () -> Unit,
     onSeek: (Float) -> Unit,
     onDelete: () -> Unit,
@@ -1008,14 +1004,7 @@ private fun RecordingCard(
                     ) {
                         Text(if (isDownloading && downloadsPaused) "下载已暂停" else if (isDownloading) "下载中…" else "下载并播放")
                     }
-                    if (canPrioritizeBle) {
-                        TextButton(
-                            onClick = onPrioritizeBleDownload,
-                            enabled = !isDownloading && !prioritized,
-                        ) {
-                            Text(if (prioritized) "已优先" else "优先下载")
-                        }
-                    } else {
+                    if (!bleFileList) {
                         TextButton(onClick = onDownload, enabled = !isDownloading) {
                             Text("仅下载")
                         }
@@ -1158,6 +1147,7 @@ private fun AudioAppPreview() {
             onStopBle = {},
             onStartRecording = {},
             onPowerOff = {},
+            onVadDb = {},
             onStopRecording = {},
             onDownload = {},
             onDownloadAndPlay = {},

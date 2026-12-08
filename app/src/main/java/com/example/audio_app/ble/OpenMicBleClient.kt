@@ -81,6 +81,8 @@ data class OpenMicBleStatus(
     /** Seconds since the current segment opened. */
     val recordSeconds: Int = 0,
     val recordFile: String? = null,
+    val soundDb: Int? = null,
+    val vadDb: Int? = null,
 ) {
     /** Battery percentage for display.
      *
@@ -137,6 +139,8 @@ data class OpenMicBleStatus(
                 recordSeg = obj.optInt("record_seg", 0),
                 recordBytes = obj.optLong("record_bytes", 0L),
                 recordSeconds = obj.optInt("record_sec", 0),
+                soundDb = obj.optInt("sound_db", -1).takeIf { it >= 0 },
+                vadDb = obj.optInt("vad_db", -1).takeIf { it in 30..100 },
                 recordFile = obj.optString("record_file", "").trim().ifBlank { null },
             )
         }
@@ -515,6 +519,7 @@ class OpenMicBleClient(
 
     fun requestWifiOff() = writeCommand("WIFI_OFF")
 
+    fun setVadDb(db: Int) = writeCommand("VAD_DB:$db")
     fun requestRecordOn() = writeCommand("REC_ON")
 
     fun requestPowerOff() = writeCommand("POWER_OFF")

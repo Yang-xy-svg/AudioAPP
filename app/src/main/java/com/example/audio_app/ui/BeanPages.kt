@@ -14,6 +14,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import kotlin.math.roundToInt
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
@@ -43,7 +47,7 @@ internal fun BeanHeading(title: String, subtitle: String) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun RecorderHome(state: AudioUiState, onRecord: () -> Unit, onPowerOff: () -> Unit, onConnections: () -> Unit) {
+internal fun RecorderHome(state: AudioUiState, onVadDb: (Int) -> Unit, onRecord: () -> Unit, onPowerOff: () -> Unit, onConnections: () -> Unit) {
     val status = state.bleStatus
     val connected = state.bleState == BleLinkState.CONNECTED
     val recording = connected && status?.recording == true
@@ -99,6 +103,17 @@ internal fun RecorderHome(state: AudioUiState, onRecord: () -> Unit, onPowerOff:
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             HomeInfo("SD 卡", if (!connected) "等待连接" else if (status?.sdMounted == true) "已就绪" else "未就绪", Modifier.weight(1f))
             HomeInfo("录音状态", if (recording) "录音中" else if (connected) "待机" else "未连接", Modifier.weight(1f))
+        }
+        if (connected && status?.vadDb != null) {
+            val saved = status.vadDb
+            var selected by remember(saved) { mutableIntStateOf(saved) }
+            Text("实时声级（估算）  " + (status.soundDb?.let { "$it dB SPL" } ?: "暂无读数"))
+            Text("启动人声检测阈值  $selected dB SPL")
+            Slider(value = selected.toFloat(), onValueChange = { selected = it.roundToInt() },
+                valueRange = 30f..100f, steps = 69)
+            Button(onClick = { onVadDb(selected) }, enabled = selected != saved && state.pendingCommand == null) {
+                Text("保存阈值（当前 $saved dB SPL）")
+            }
         }
         Text("声音会保存在录音豆的 SD 卡中", Modifier.fillMaxWidth(), textAlign = TextAlign.Center, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }

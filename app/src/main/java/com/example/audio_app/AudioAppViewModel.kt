@@ -233,9 +233,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 val wasIdle = _state.value.bleStatus?.let {
                     it.sdMounted == true && !it.recording && it.recordSeg == 0
                 } == true
-                if (!wasIdle && status.sdMounted == true && !status.recording && status.recordSeg == 0) {
-                    bleRefreshRequested = true
-                }
+                val becameIdle = !wasIdle && status.sdMounted == true && !status.recording && status.recordSeg == 0
                 val now = SystemClock.elapsedRealtime()
                 _state.update {
                     it.copy(
@@ -244,6 +242,10 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                             it.recordingStartedAtMs, status.recording, status.recordSeconds, now,
                         ),
                     )
+                }
+                if (becameIdle && !_state.value.wifiTransfer) {
+                    bleRefreshRequested = true
+                    if (bleSyncJob?.isActive != true) startBleSync()
                 }
                 if (autoQueryOnWifi && status.apRunning == _state.value.useAccessPoint && !status.wifiIp.isNullOrBlank() && !status.recording && status.recordSeg == 0) {
                     autoQueryOnWifi = false
@@ -333,15 +335,6 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
         _state.update { it.copy(priorityBleName = null) }
     }
 
-    fun prioritizeBleDownload(recording: Recording) {
-        val current = _state.value
-        if (current.wifiTransfer || current.bleState != BleLinkState.CONNECTED || !current.bleFilesLoaded ||
-            recording.name in current.cachedNames || current.recordings.none { it.name == recording.name }) return
-        manualBleRequests.add(recording.name)
-        _state.update { it.copy(priorityBleName = recording.name, error = null, notice = null) }
-        if (bleSyncJob?.isActive != true) startBleSync()
-    }
-
     fun downloadAllWifi() {
         if (!_state.value.wifiTransfer || _state.value.connectedAddress == null) {
             _state.update { it.copy(error = "请先连接 WiFi 并刷新文件列表") }
@@ -349,7 +342,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
         }
         _state.value.recordings
             .filterNot { repository.isCached(it.name) }
-            .sortedWith(compareBy(OpenMicProtocol.oldestRecordingFirst) { it.name })
+            .sortedWith(compareBy(OpenMicProtocol.newestRecordingFirst) { it.name })
             .forEach { downloadFile(it, false) }
     }
 
@@ -441,6 +434,12 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
      *  recording, so the WiFi side of this app is unavailable until recording
      *  stops. The button state is never set optimistically - it follows the
      *  recording flag the device reports back. */
+    fun setVadDb(db: Int) {
+        if (db !in 30..100 || _state.value.bleStatus?.vadDb == null || _state.value.pendingCommand != null) return
+        _state.update { it.copy(pendingCommand = "VAD_DB:$db", error = null) }
+        bleClient.setVadDb(db)
+    }
+
     fun startRecording() {
         if (_state.value.bleState != BleLinkState.CONNECTED) {
             _state.update { it.copy(error = "请先连接录音卡的蓝牙", notice = null) }
@@ -872,7 +871,11 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
             manualBleRequests.add(recording.name)
             if (playWhenDone) playAfterBle = recording.name
             bleRefreshRequested = true
-            _state.update { it.copy(notice = "已加入蓝牙同步队列，录音停止后自动传输", error = null) }
+            _state.update { it.copy(
+                priorityBleName = if (playWhenDone) recording.name else it.priorityBleName,
+                notice = if (playWhenDone) "已优先安排，下载完成后播放" else "已加入蓝牙同步队列",
+                error = null,
+            ) }
             if (bleSyncJob?.isActive != true) startBleSync()
             return
         }
@@ -971,10 +974,12 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                         cachedNames = repository.cachedRecordings().mapTo(mutableSetOf()) { file -> file.name },
                         usingCachedLibrary = false,
                         bleFilesLoaded = true,
-                        priorityBleName = it.priorityBleName?.takeIf(names::contains),
+                        priorityBleName = it.priorityBleName?.takeIf(manualBleRequests::contains),
                     ) }
+                    val failed = mutableSetOf<String>()
+                    var lastError: String? = null
                     fun nextFile() = if (_state.value.downloadsPaused) null else queue.next(_state.value.priorityBleName) {
-                        it.name in manualBleRequests || !repository.wasBleImported(it)
+                        it.name !in failed && (it.name in manualBleRequests || repository.needsBleDownload(it))
                     }
                     val first = nextFile()
                     if (first != null) bleClient.withFastFileConnection {
@@ -985,15 +990,24 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                                 syncBleFile(file, queue)
                             } catch (_: BleDownloadPreempted) {
                                 // Keep the partial file and immediately select the priority item.
+                            } catch (error: RecorderBusyException) {
+                                throw error
+                            } catch (error: IOException) {
+                                if (!bleIdle()) throw error
+                                val name = file.name
+                                failed.add(name)
+
+                                _state.update { it.copy(priorityBleName = it.priorityBleName?.takeUnless { p -> p == name }) }
+                                lastError = "$name · ${error.message}"
                             }
                             file = nextFile()
                         }
                     }
-                    if (!_state.value.downloadsPaused) _state.update { it.copy(bleSyncMessage = "蓝牙同步完成 · 录音已保存到手机") }
+                    if (!_state.value.downloadsPaused) _state.update { it.copy(bleSyncMessage = lastError?.let { message -> "部分文件稍后重试 · $message" } ?: "蓝牙同步完成 · 录音已保存到手机") }
                     // Wake promptly after a recording or a manual refresh; idle polling
                     // also picks up files written before this phone connected.
                     var waited = 0
-                    while (waited < 30 && bleIdle() && !bleRefreshRequested && (manualBleRequests.isEmpty() || _state.value.downloadsPaused)) {
+                    while (waited < 30 && bleIdle() && !bleRefreshRequested && (manualBleRequests.all { it in failed } || _state.value.downloadsPaused)) {
                         delay(1000)
                         waited++
                     }
@@ -1011,7 +1025,7 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
     }
 
     private suspend fun syncBleFile(file: BleRemoteFile, queue: BleDownloadQueue) {
-        _state.update { it.copy(bleSyncMessage = "蓝牙同步中 · ${OpenMicProtocol.displayName(file.name)}") }
+        _state.update { it.copy(bleSyncMessage = "正准备读取 · ${OpenMicProtocol.displayName(file.name)}") }
         val progress = DownloadProgress()
         try {
             repository.downloadBle(bleClient, file, canContinue = {
@@ -1021,7 +1035,13 @@ class AudioAppViewModel(application: Application) : AndroidViewModel(application
                 idle
             }) { received, total ->
                 progress.sample(received, total, SystemClock.elapsedRealtime())?.let { sample ->
-                    _state.update { it.copy(transfers = it.transfers + (file.name to sample)) }
+                    val label = OpenMicProtocol.displayName(file.name)
+                    val message = if (sample.bytesPerSecond > 0) {
+                        "$label · 已接收 ${formatByteCount(received)} / ${formatByteCount(total)}"
+                    } else {
+                        "$label · 已保存 ${formatByteCount(received)} / ${formatByteCount(total)}"
+                    }
+                    _state.update { it.copy(bleSyncMessage = message, transfers = it.transfers + (file.name to sample)) }
                 }
             }
             manualBleRequests.remove(file.name)

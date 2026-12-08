@@ -21,17 +21,17 @@ import java.nio.ByteOrder
 class RecordingTransferTest {
     @get:Rule val temporaryFolder = TemporaryFolder()
 
-    @Test fun oldestUsesFirmwareSequenceIncludingUndatedFiles() {
+    @Test fun newestUsesFirmwareSequenceIncludingUndatedFiles() {
         val older = BleRemoteFile("0009-.WAV", 128)
         val newer = BleRemoteFile("9999-20261124T230000.WAV", 128)
         val newest = BleRemoteFile("10000-20261124T230100.WAV", 128)
         val queue = BleDownloadQueue(listOf(newest, newer, older))
-        assertEquals(older, queue.next(null) { true })
-        assertEquals(newer, queue.next(null) { it != older })
-        assertEquals(newest, queue.next(null) { it == newest })
+        assertEquals(newest, queue.next(null) { true })
+        assertEquals(newer, queue.next(null) { it != newest })
+        assertEquals(older, queue.next(null) { it == older })
     }
 
-    @Test fun newestPriorityWinsAndCompletingItRestoresOldest() {
+    @Test fun manualPriorityWinsAndCompletingItRestoresNewest() {
         val a = BleRemoteFile("0001-.WAV", 128)
         val b = BleRemoteFile("0002-.WAV", 128)
         val c = BleRemoteFile("0003-.WAV", 128)
@@ -40,12 +40,12 @@ class RecordingTransferTest {
         assertTrue(queue.shouldYield(b.name, c.name))
         assertEquals(c, queue.next(c.name) { true })
         assertFalse(queue.shouldYield(c.name, c.name))
-        assertEquals(a, queue.next(null) { it != c })
+        assertEquals(b, queue.next(null) { it != c })
     }
 
     @Test fun switchingToAnotherFilePreservesAndResumesExactPartialBytes() = runBlocking {
-        val a = BleRemoteFile("0001-.WAV", 128)
-        val b = BleRemoteFile("0002-.WAV", 128)
+        val a = BleRemoteFile("0002-.WAV", 128)
+        val b = BleRemoteFile("0001-.WAV", 128)
         val queue = BleDownloadQueue(listOf(b, a))
         val partialA = temporaryFolder.newFile("a.blepart")
         val partialB = temporaryFolder.newFile("b.blepart")

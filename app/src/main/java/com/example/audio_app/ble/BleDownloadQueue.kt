@@ -3,7 +3,7 @@ package com.example.audio_app.ble
 import com.example.audio_app.data.OpenMicProtocol
 
 internal class BleDownloadQueue(files: List<BleRemoteFile>) {
-    private val ordered = files.sortedWith(compareBy(OpenMicProtocol.oldestRecordingFirst) { it.name })
+    private val ordered = files.sortedWith(compareBy(OpenMicProtocol.newestRecordingFirst) { it.name })
 
     fun next(priority: String?, isPending: (BleRemoteFile) -> Boolean): BleRemoteFile? =
         ordered.firstOrNull { it.name == priority && isPending(it) }
